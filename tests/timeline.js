@@ -28,7 +28,7 @@ vm.runInThisContext(script,{filename:'app.js'})
 global.testSample=sample;
 global.assert=assert;
 global.fsCheckClearButton=()=>fs.readFileSync('index.html','utf8').includes('id="galleryContext2"');
-global.compileStandalone=data=>JSON.parse(require('child_process').execFileSync(process.env.PYTHON||'python',['-c','import sys,json;sys.path.insert(0,"../extensions/forge-multi-hiresfix");from multi_hires_core import compile_recipe; print(json.dumps(compile_recipe(**json.load(sys.stdin))))'],{input:JSON.stringify(data),encoding:'utf8'}));
+global.compileStandalone=data=>JSON.parse(require('child_process').execFileSync(process.env.PYTHON||'python',['-c','import sys,json;sys.path.insert(0,"bundled/forge-multi-hiresfix");from multi_hires_core import compile_recipe; print(json.dumps(compile_recipe(**json.load(sys.stdin))))'],{input:JSON.stringify(data),encoding:'utf8'}));
 global.simulatePlan=data=>JSON.parse(require('child_process').execFileSync(process.env.PYTHON||'python',['tests/plan_fixture.py'],{input:JSON.stringify(data),encoding:'utf8'}));
 vm.runInThisContext(`
 let records=[],jobs=[],job={},grouped=false

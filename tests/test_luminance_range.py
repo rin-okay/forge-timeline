@@ -5,7 +5,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import patch
 from test_sessions import api, C
 
-EXT=Path(__file__).resolve().parents[2]/'extensions'/'forge-lum-experiment'
+EXT=Path(__file__).resolve().parents[1]/'bundled'/'forge-lum-experiment'
 sys.path.insert(0,str(EXT))
 from lumex_range import parse_range, range_weight, make_post_cfg
 

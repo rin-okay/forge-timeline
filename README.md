@@ -54,13 +54,21 @@ python companion.py --host 192.168.1.100 --forge http://127.0.0.1:7860 --port 78
 
 Open `http://192.168.1.100:7863` on the phone. The companion is plain HTTP and has no browser login; anyone with network access can generate images, read results, or delete checkpoints. Keep it off the public internet, use loopback by default, and use an encrypted trusted tunnel for remote access. Forge authentication and reverse proxies have not been tested.
 
-### Optional integrations
+### Included in this installation
 
-The core Timeline works without the other projects. Install the following separately only if you want their additional features:
+One Timeline install includes all five integrations. Keep the `bundled` folder inside the extension. Forge loads the entry points from Timeline's `scripts` directory when it starts.
 
-- [Forge Lum Experiment](https://github.com/rin-okay/rin-projects/tree/e4b4b860/extensions/forge-lum-experiment) — luminance and noise manipulation.
-- [ControlNet Seed Tools](https://github.com/rin-okay/rin-projects/tree/e4b4b860/extensions/forge-controlnet-seed-tools) — optional ControlNet preprocessor seed controls.
-- [Multi-Hiresfix](https://github.com/rin-okay/rin-projects/tree/e4b4b860/extensions/forge-multi-hiresfix), [Sigma Reset](https://github.com/rin-okay/rin-projects/tree/e4b4b860/extensions/forge-sigma-reset), and [CFG Scheduler](https://github.com/rin-okay/rin-projects/tree/e4b4b860/extensions/forge-cfg-scheduler) — native Forge Neo replay of portable prompt tags outside Timeline. These are not required for Timeline's own sampling.
+| Integration | What it adds |
+| --- | --- |
+| Forge Lum Experiment | Initial noise shaping, luminance ranges and previews |
+| ControlNet Seed Tools | Preprocessor seeds and per-image variation for Neo's built-in ControlNet |
+| Sigma Reset | Reset tags in native Forge generation |
+| CFG Scheduler | Scheduled CFG tags in native Forge generation |
+| Multi-Hiresfix | Native replay of Timeline's numbered hires recipes |
+
+These scripts also affect native Forge Neo. Models, ControlNet weights and upscalers are still supplied by your Forge installation. The companion remains a separate process. No controller is included.
+
+**Existing installs.** Each integration checks active extensions for its original Python entry filename, even in renamed directories. An active standalone copy takes precedence. Timeline does not check its version or overwrite it. If a standalone version is outdated, update it or disable it and fully restart Forge to use the bundled copy. Disabling a standalone copy alone therefore leaves that feature enabled through Timeline. Check the Forge console for `[Timeline] Loaded bundled` or `[Timeline] Using standalone` and any startup errors. Keep only one active standalone copy of each integration.
 
 ### Troubleshooting and updates
 
@@ -72,7 +80,7 @@ The core Timeline works without the other projects. Install the following separa
 - **Updating:** stop the companion, run `git pull` inside the extension directory (or reinstall the ZIP), then fully restart Forge and the companion. Save important renders before restarting.
 - **Uninstalling:** stop the companion and disable/remove the extension, then restart Forge. Saved output files and user data are separate from the extension.
 
-This standalone repository is a snapshot of [the running Timeline source at e4b4b860](https://github.com/rin-okay/rin-projects/tree/e4b4b860f87cecd7f264e2bb223c35b4285e93dd/forge-timeline). See [PORTABILITY_TESTS.md](PORTABILITY_TESTS.md) for the original live regression results; a clean installation has not been independently GPU-tested as part of this extraction.
+The bridge and bundled integrations originate from [the running Timeline source at e4b4b860](https://github.com/rin-okay/rin-projects/tree/e4b4b860f87cecd7f264e2bb223c35b4285e93dd/forge-timeline). See [PORTABILITY_TESTS.md](PORTABILITY_TESTS.md) for the original live regression results; a clean installation has not been independently GPU-tested as part of this extraction.
 
 ## Mobile workspace and generation controls
 
@@ -137,9 +145,7 @@ Image exports retain standard Forge parameters and literal tags for the pass
 prefix that produced the image. A base render excludes future hires passes;
 each completed hires image includes the passes through itself. The alternate
 [standalone Forge Neo extension](https://github.com/rin-okay/rin-projects/tree/e4b4b860/extensions/forge-multi-hiresfix)
-consumes the same tags without Timeline or its companion. Install the current
-Multi-Hiresfix and sister extensions (Sigma Reset, Lum Experiment and CFG
-Scheduler) in Forge Neo. Replay supports one SDXL txt2img or img2img image at
+consumes the same tags without Timeline or its companion. This package already includes the native replay scripts. Replay supports one SDXL txt2img or img2img image at
 a time, Euler/Euler a. Model, additional modules, RNG source, sampler and
 global Forge settings must match. Mid-pass seed changes affect ancestral
 noise in Euler a; Euler has no per-step random noise, so a mid-pass seed
@@ -337,7 +343,7 @@ Use `<inspection:2:5> <inspection:2:10>` to preview twice and pause on the secon
 
 ### ControlNet and Lum Experiment
 
-Restart Forge after updating. In Panels → ControlNet, select a pass, enable it, attach an image (PNG, JPEG or WebP under 8 MB and up to 16 megapixels is uploaded directly; other browser-decodable or oversized images are converted to JPEG), and choose a compatible SDXL control model and preprocessor. Use None for an already prepared map. The panel follows the native ControlNet layout: control type filters, preprocessor/model dropdowns, sliders with editable values, a dual-handle Timestep Range, mode radios and a detected-map preview. One reference unit is supported per pass. The preview is for inspection; masks and pose editing are not yet supported. Pixel Perfect, resolution, thresholds, weight, resize mode and control priority use Neo’s integrated ControlNet. Installing ControlNet Seed Tools adds its preprocessor seed and the per-image variation checkbox. The reference is normalized to RGB PNG and retained under `~/.rin-forge-timeline/controlnet/` until manually deleted. Identical references share a file.
+Restart Forge after updating. In Panels → ControlNet, select a pass, enable it, attach an image (PNG, JPEG or WebP under 8 MB and up to 16 megapixels is uploaded directly; other browser-decodable or oversized images are converted to JPEG), and choose a compatible SDXL control model and preprocessor. Use None for an already prepared map. The panel follows the native ControlNet layout: control type filters, preprocessor/model dropdowns, sliders with editable values, a dual-handle Timestep Range, mode radios and a detected-map preview. One reference unit is supported per pass. The preview is for inspection; masks and pose editing are not yet supported. Pixel Perfect, resolution, thresholds, weight, resize mode and control priority use Neo’s integrated ControlNet. Bundled ControlNet Seed Tools adds its preprocessor seed and the per-image variation checkbox. The reference is normalized to RGB PNG and retained under `~/.rin-forge-timeline/controlnet/` until manually deleted. Identical references share a file.
 
 ControlNet uses the regular timeline add and remove nodes at its guidance boundaries. Tap either node to edit the corresponding position or use Add node → Add/Remove ControlNet. Start 3 and stop 10 runs after three completed scheduler steps through the tenth update. The stored fractions scale when the step count changes. Sigma resets revisit the window, and a resume uses the restored scheduler position. Exact steps require Neo’s standard ControlNet linked control. Disable exact steps for native percentage timing or adapters without that interface. Each Forge job rebuilds conditioning, so use deterministic preprocessors or a prepared map for comparisons.
 
@@ -350,7 +356,7 @@ Timeline → Add node → **Luminance / noise manipulation** exposes the same in
 <lumrange:from=6:to=23:gain=0.6:shape=left:mode=tonal:lum=0.5:strength=1>
 ```
 
-Intervals follow the **executed step clock within each pass** (including sigma reset steps), not the scheduler position. The range adds VAE-calibrated offsets to the post-CFG denoised estimate; it does not replace the latent, draw fresh noise or alter the RNG. It is evaluated in the PC-owned sampler, with no mandatory decode/request boundary. A paused run prepares the same deterministic map and continues at its restored executed step. Both tags are retained in prompt metadata. Install/update Forge Lum Experiment alongside Timeline to replay the range in native Forge txt2img. Ranges also work on img2img and Hiresfix passes; Timeline uses numbered tags such as `<hr2lumrange:from=3:to=15:gain=0.6:mode=tonal:lum=0.4>`. Update the standalone Multi-Hiresfix extension to replay numbered passes in native Forge. Initial noise injection remains limited to fresh base txt2img. Exact GPU equivalence is not yet verified.
+Intervals follow the **executed step clock within each pass** (including sigma reset steps), not the scheduler position. The range adds VAE-calibrated offsets to the post-CFG denoised estimate; it does not replace the latent, draw fresh noise or alter the RNG. It is evaluated in the PC-owned sampler, with no mandatory decode/request boundary. A paused run prepares the same deterministic map and continues at its restored executed step. Both tags are retained in prompt metadata. The included Forge Lum Experiment handles native txt2img range replay. Ranges also work on img2img and Hiresfix passes; Timeline uses numbered tags such as `<hr2lumrange:from=3:to=15:gain=0.6:mode=tonal:lum=0.4>`. The included Multi-Hiresfix handles numbered passes in native Forge. Initial noise injection remains limited to fresh base txt2img. Exact GPU equivalence is not yet verified.
 
 
 Timeline imports native Neo `ControlNet 0`, `ControlNet 1`, etc. infotext, including the native Hr Option (Both, Low res only, High res only) and optional ControlNet Seed Tools fields. Native imports use native percentage timing, not rounded exact scheduler steps. A native Both unit is copied to the base and first hires pass; attaching the missing reference to either also attaches it to the other if still empty. Native image metadata does not include reference pixels: reattach the original reference before generating. Timeline currently supports one unit per pass; imports with overlapping units report an error instead of silently discarding conditioning.
