@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><title>Forge · Timeline</title>
-<link rel="stylesheet" href="/timeline.css"><script defer src="/app.js"></script></head><body>
+<link rel="stylesheet" href="/timeline.css"><script defer src="/workspace.js"></script><script defer src="/app.js"></script></head><body>
 <div class="editor-pane">
 <div class="editor-scroll" id="editorScroll" role="region" aria-label="Generation editor" tabindex="0">
 <div class="shell">
@@ -19,7 +19,7 @@
 
 <section class="panel" id="timelinePanel" aria-label="Timeline"><div class="timeline-bar"><div id="totalSummary" aria-label="Timeline quick links"></div><button id="addBtn">+ Node</button></div><div id="timelineBody">
 <div class="graphhead"><span title="Add node at this step; colors show scheduled prompt activity">Add</span><span title="Click a step to toggle preview before its event">Step</span><span>Events</span><span class="right">Noise →</span></div><div id="timeline"></div><div class="pad divider timeline-legend"><div class="legend"><span><i class="dot" style="background:var(--blue)"></i>Target σ</span><span><i class="dot" style="background:#b9a2ff"></i>Repeat σ</span><span><i class="dot" style="background:#ffb68a"></i>Sampler noise</span><span><i class="dot" style="background:#ff709e"></i>Injection noise</span><span><i class="dot" style="background:#65d9ab"></i>Hiresfix noise</span><span><i class="dot" style="background:#e3d765"></i>Img2img noise</span><span>Log scale · est.</span></div></div></div></section>
-<details class="panel checkpoints" open><summary><h2>Checkpoints & branches</h2><span id="cpCount" class="muted tiny"></span></summary><div class="branchbar"><span>Active branch: <span id="branchName"></span></span><button id="renameTab" class="ghost">Rename</button></div><div id="checkpointList"></div><div id="branchList"></div><div class="pad divider"><button id="checkpointBtn" class="ghost">Save checkpoint</button><p class="info" id="cpNotice">Tabs are saved here. Checkpoints expire when Forge restarts.</p></div></details>
+<details class="panel checkpoints" open><summary><h2>Checkpoints & branches</h2><span id="cpCount" class="muted tiny"></span></summary><div class="branchbar"><span>Active branch: <span id="branchName"></span></span><button id="renameTab" class="ghost">Rename</button></div><div id="checkpointList"></div><div id="branchList"></div><div class="pad divider"><button id="checkpointBtn" class="ghost">Save checkpoint</button><p class="info" id="cpNotice">Connecting to PC storage…</p></div></details>
 </div></div>
 <details class="panel img2img-panel" id="img2imgView" hidden aria-label="Img2img settings">
  <summary class="img2img-head"><h2>Img2img settings</h2><label class="img-mode-toggle"><span>Enable Img2img</span><input type="checkbox" id="img2imgPanelEnabled" aria-label="Enable img2img in settings"></label></summary>
@@ -56,6 +56,7 @@
    <button type="button" data-viewer-folder="saved" aria-pressed="false"><span class="folder-icon" aria-hidden="true"></span>saved <span class="folder-count"></span></button>
   </nav>
   <div class="browser-main">
+   <small id="browserIndexWarning" role="status" hidden>Image list could not be saved on this device. New entries may disappear after reloading.</small>
    <div class="browser-path"><b id="browserPath">Images</b><span id="browserCount"></span></div>
    <div class="browser-scroll" id="browserScroll" aria-label="Image thumbnails" tabindex="0"><div class="browser-space" id="browserSpace"><div class="browser-window" id="browserWindow"></div></div><div id="browserEmpty" class="browser-empty" hidden>No matching images</div></div>
    <div class="browser-position"><output id="browserPosition">0 / 0</output><input type="range" id="browserJump" min="0" max="0" value="0" aria-label="Quick scroll through images"></div>
@@ -84,6 +85,7 @@
   <div class="panel-top"><button id="exportSettings">Export settings</button><button id="importSettings">Import settings</button><input id="settingsFile" type="file" accept=".json" hidden></div>
  </div>
  <div class="settings-options">
+<button type="button" id="pref_mirrorDock" aria-pressed="false">Mirror bottom pane</button>
 <label><span>Show generation button when dock is collapsed</span><input type="checkbox" id="pref_lockedGenerate"></label>
 <label><span>Show EZ Scroll bar in bottom pane</span><input type="checkbox" id="pref_ezScroll"></label>
 <label><span>Prompt extras</span><input type="checkbox" id="pref_promptExtras"></label>
@@ -98,7 +100,7 @@
  <div class="pad generation-tools"><button id="renderBtn">Render current</button><button id="extendBtn">Add steps</button></div>
  <div class="pad"><div id="compareLive">Final latent SHA-256</div><small id="digestLive" style="overflow-wrap:anywhere"></small></div><details class="pad"><summary id="memoryCount">Forge memory</summary><div id="memoryList"></div></details><div class="settings-options"><label><span>Use segmented sampler for comparison</span><input id="segmentedOption" type="checkbox"></label>
   <label><span>Confirm checkpoint deletion</span><input type="checkbox" id="confirmCheckpointOption"></label>
-  <label><span>Confirm tab closure</span><input type="checkbox" id="confirmTabOption"></label>
+  <small>Deleting a seed tab always asks for confirmation.</small>
   <label><span>Always pause before hiresfix</span><input type="checkbox" id="pauseBeforeHiresOption"></label>
  </div>
  </div>
@@ -108,7 +110,11 @@
 <nav class="app-tabs" aria-label="Application sections"><div class="app-tabs-inner"><button id="appGenerate" type="button">Prompt</button><button id="appTimeline" type="button">Timeline</button><button id="appParams" type="button">Params</button><button id="appSliders" type="button">Sliders</button><button id="appSettings" type="button">Panels</button><button id="appViewer" type="button">Browser</button></div></nav>
 </div>
 <section class="footer generation-dock" aria-label="Generation controls">
-<div class="dock-collapse-row"><button type="button" class="dock-collapse-handle" id="dockCollapseHandle" aria-label="Hide generation controls" aria-expanded="true" aria-controls="dockInner" title="Swipe down to hide controls; swipe up to show"></button><button type="button" id="collapsedRunBtn" class="primary" title="Start the generation.">Start</button></div>
+<div class="dock-collapse-row">
+ <button type="button" id="dockReduce" class="dock-arrow" aria-label="Collapse lower pane" title="Collapse lower pane" aria-controls="dockInner"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v16m-7-7 7 7 7-7"/></svg></button>
+ <button type="button" id="collapsedRunBtn" class="primary" title="Start the generation.">Start</button>
+ <button type="button" id="dockExpand" class="dock-arrow" aria-label="Expand lower pane" title="Expand lower pane" aria-controls="dockInner"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
+</div>
 <div class="dock-inner" id="dockInner">
  <nav class="dock-nav" aria-label="Workspace navigation">
   <div class="dock-nav-items tab-scroll" id="tabStrip" role="tablist" aria-label="Starting seed collections"></div>
@@ -117,7 +123,7 @@
  <div class="dock-grid">
   <div class="dock-preview">
    <div class="preview" id="dockPreviewOpen" role="button" tabindex="0" aria-label="Open preview and browse gallery"><canvas id="canvas" width="480" height="270" hidden aria-hidden="true"></canvas><img id="dockImage" alt="Image preview" hidden draggable="false"></div>
-   <div class="dock-status"><span id="seedDisplay"></span><div class="dock-status-line"><b id="stateTitle" role="status">Ready</b><span id="stepMetric">0 / 70</span><span>σ <b id="sigmaMetric">14.61</b></span><span>CFG <b id="cfgMetric">6</b></span></div><div class="progress"><i id="progressBar" style="width:0%"></i></div></div>
+   <div class="dock-status"><span id="seedDisplay"></span><div class="dock-status-line"><b id="stateTitle" role="status">Ready</b><span id="stepMetric">0 / 70</span><span>σ <b id="sigmaMetric">14.61</b></span><span>CFG <b id="cfgMetric">6</b></span></div><div class="progress"><i id="progressBar" style="width:0%"></i><span id="progressMarkers"></span></div></div>
   </div>
   <div class="dock-actions">
    <button id="createCheckpointBtn" type="button" hidden aria-hidden="true" disabled></button>

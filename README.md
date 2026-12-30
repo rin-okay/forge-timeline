@@ -44,7 +44,7 @@ python companion.py --forge http://127.0.0.1:7861 --port 7863
 
 ### 4. Open and generate
 
-Visit [http://127.0.0.1:7863](http://127.0.0.1:7863) in a browser on the Forge PC. Enter a prompt, choose Euler or Euler a, set generation parameters, add a Pause or Checkpoint node in the Timeline tab, and press **New** or **Resume**. At an intentional pause, edit future events and press Resume to continue from the saved latent.
+Visit [http://127.0.0.1:7863](http://127.0.0.1:7863) in a browser on the Forge PC. Enter a prompt, choose Euler, Euler a or DPM++ 2M, set generation parameters, add a Pause or Checkpoint node in the Timeline tab, and press **New** or **Resume**. At an intentional pause, edit future events and press Resume to continue from the saved latent.
 
 For phone access on a trusted private LAN, use the Forge PC's own private IPv4 address in place of the example below:
 
@@ -80,7 +80,7 @@ These scripts also affect native Forge Neo. Models, ControlNet weights and upsca
 - **Updating:** stop the companion, run `git pull` inside the extension directory (or reinstall the ZIP), then fully restart Forge and the companion. Save important renders before restarting.
 - **Uninstalling:** stop the companion and disable/remove the extension, then restart Forge. Saved output files and user data are separate from the extension.
 
-The bridge and bundled integrations originate from [the running Timeline source at e4b4b860](https://github.com/rin-okay/rin-projects/tree/e4b4b860f87cecd7f264e2bb223c35b4285e93dd/forge-timeline). See [PORTABILITY_TESTS.md](PORTABILITY_TESTS.md) for the original live regression results; a clean installation has not been independently GPU-tested as part of this extraction.
+The bridge and bundled integrations originate from [the Timeline source at 9d2493f](https://github.com/rin-okay/rin-projects/tree/9d2493f70937c9067e4511bbbfe0a351bf8f5c71/forge-timeline). See [PORTABILITY_TESTS.md](PORTABILITY_TESTS.md) for the original live regression results; a clean installation has not been independently GPU-tested as part of this extraction.
 
 ## Mobile workspace and generation controls
 
@@ -118,7 +118,7 @@ The bridge reconciles workspace references when a run starts. Unreferenced manag
 removed or evicted with its seed collection. The PC pins
 the first new-seed preview even if the browser is disconnected. Clearing or
 removing images releases gallery-only references without affecting ordinary
-checkpoints or the active generation. Browser storage limits still apply: gallery snapshots are stored locally and if storage is full, new snapshots survive only in memory for the current page. Restarting Forge clears both backend caches; the saved UI snapshot alone cannot restore a latent.
+checkpoints or the active generation. The companion saves gallery and checkpoint snapshots together on the PC. Restarting Forge clears both backend caches; the saved UI snapshot alone cannot restore a latent.
 
 ## Portable multi-Hiresfix recipes
 
@@ -144,12 +144,12 @@ intended to be edited retrospectively.
 Image exports retain standard Forge parameters and literal tags for the pass
 prefix that produced the image. A base render excludes future hires passes;
 each completed hires image includes the passes through itself. The alternate
-[standalone Forge Neo extension](https://github.com/rin-okay/rin-projects/tree/e4b4b860/extensions/forge-multi-hiresfix)
+[standalone Forge Neo extension](https://github.com/rin-okay/rin-projects/tree/9d2493f70937c9067e4511bbbfe0a351bf8f5c71/extensions/forge-multi-hiresfix)
 consumes the same tags without Timeline or its companion. This package already includes the native replay scripts. Replay supports one SDXL txt2img or img2img image at
-a time, Euler/Euler a. Model, additional modules, RNG source, sampler and
+a time with Euler, Euler a or DPM++ 2M. Model, additional modules, RNG source, sampler and
 global Forge settings must match. Mid-pass seed changes affect ancestral
-noise in Euler a; Euler has no per-step random noise, so a mid-pass seed
-change alone does not change its image.
+noise in Euler a. Euler and DPM++ 2M use the new seed only when another
+operation draws noise, such as a sigma reset.
 
 New img2img exports include a `tlimg2img` source tag containing the original
 input's file and decoded-pixel hashes, base denoising strength, resize mode
@@ -203,6 +203,24 @@ have not been validated.
 
 The companion on port 7863 opens a blank workflow on first use. Paste a prompt or use Import metadata in the Prompt tab or generation settings. Upload image reads embedded Forge generation parameters from the original image (up to 32 MiB), fills the editable metadata box, and Convert to timeline applies it. Images without generation parameters leave the existing text intact. Importing creates a fresh, selected, blank checkpoint at step zero, in the seed tab matching the imported starting seed (a new tab if that seed is not already present). The original checkpoint and gallery remain unchanged. Press **Resume** to recreate the image from the imported settings; no sampling runs during import. Long-press a completed gallery render and choose **Import recipe**, or use **Import recipe** in the Browser image viewer, for the same behavior. Ordinary gallery selection still restores its saved state. **Import img2img** in the Browser instead uses the selected image as a new input. This imports settings without restoring a latent. When portable img2img metadata refers to a saved source, Timeline offers that input; otherwise copy the exact cached source into the receiving account before importing, or explicitly select a new img2img source to make a different image. Imported schedules and reset tags produce timeline events. Pauses, checkpoints and intermediate previews only occur when requested through nodes or controls. The final render is automatic.
 
+### Moving existing workspaces to the PC
+
+1. Finish active and queued jobs. If an older page reported **Gallery storage is full** or **Local storage unavailable or full**, leave it open. Do not refresh, clear site data or start another Timeline page yet.
+2. Update the whole Timeline folder, including `workspace.js` and `workspace_store.py`. Restart **only the companion** under the same PC account and address. Leave Forge running to keep resumable latents.
+3. For an old page with unsaved entries, transfer its in-memory state **before reloading**. Run the following in the console of that original Timeline page, or use it as a bookmark URL on a mobile browser that supports JavaScript bookmarks. This only loads code from the updated companion on the same address. Wait for **Verified on PC**. If it fails, keep the page open. This operation refuses to overwrite an existing PC workspace.
+
+   ```text
+   javascript:void(import(location.origin+'/workspace.js').then(()=>window.rescueTimelineWorkspace()).then(message=>alert(message),error=>alert(error.message)))
+   ```
+
+4. Reload in the original browser profile at the same address. With no unsaved entries, skip step 3. On first load, the app transfers the saved gallery, checkpoints, branches, archive, tabs, pins and selection. The companion keeps the initial migration snapshot separately. Timeline reads the transfer back and compares it before removing unchanged legacy browser keys. Check **Timeline → Checkpoints & branches** for **Saved on PC**. Repeat for other profiles with their own histories.
+
+The companion uses `~/.rin-forge-timeline/workspaces.sqlite3` on the PC. Stop the companion before copying this database for backup. It includes private prompts and may include input data. The original migration snapshot is retained even if you delete individual entries later. Back up the output and input directories separately. Existing retention rules for new gallery entries, seed tabs and archived checkpoints still apply.
+
+Each browser profile and origin keeps its own random workspace key in IndexedDB. Do not clear site data: losing the key disconnects that profile from its PC history. Only unsent or unconfirmed snapshots are queued in IndexedDB. The browser also keeps small UI preferences and run links. If a save fails, leave the page open for retries. Use one editing page per profile. A conflicting save is rejected rather than overwriting a newer revision. The companion accepts up to 128 MiB per uncompressed workspace request.
+
+The database stores recipes, links and checkpoint state. It cannot recreate deleted files, lost browser-only edits after a refresh, or the live sampler state after a Forge restart. A missing image keeps its gallery record.
+
 ### Timeline output files
 
 Timeline writes under `%USERPROFILE%\.rin-forge-timeline\outputs` on the Forge PC.
@@ -236,7 +254,7 @@ the running arrow and queued clock. Tap the selected tab again to reach
 another active run in the same collection.
 
 The five most recently created seed collections survive page reloads within
-browser storage limits. Reusing a seed does not change its age. The sixth
+the same PC workspace. Reusing a seed does not change its age. The sixth
 distinct seed evicts the oldest unpinned idle collection. Hold a seed tab
 to **Pin** or **Unpin** it. Pinned tabs stay on the left, in creation order. Pins survive reloads and count toward the five
 slots. If all slots are pinned or busy, unpin a tab or wait for a job to finish.
@@ -293,7 +311,7 @@ them clears the outline. Branch links survive browser reloads while the
 PC companion is running; its in-memory queue and Forge latents do not
 survive a service restart.
 
-Pause finishes a sampler step. Enable Always pause before hiresfix in Settings to stop on the completed base latent before the hiresfix transition; Resume continues into the next pass. Wait until Sending… changes to Pause. The PC now runs every segment through the next intentional pause or completion. You can switch apps, lock your phone, or close the page. Reopening the same address or returning to Safari reconnects to the companion and catches up on progress, previews, renders and checkpoint events. Resume submits the edited remainder. Keep Forge and the companion running. The companion retains the latest run in memory, and the browser keeps its tabs and checkpoint list in local storage. A PC restart or service restart interrupts execution. The dock preview displays the latest decoded denoiser prediction. Render current performs a full VAE decode of a copy of the saved noisy latent and adds the result to the gallery without advancing the sampler or changing its RNG. Remove in the viewer removes only the selected gallery entry without deleting browser renders or manual checkpoints. Save copies the active preview’s original encoded image (including native metadata) to Forge Neo’s manual Save / Favorites directory (outdir_save). Timeline files have a tl- prefix and a full record ID, with -latent for full latent decodes. Repeated saves of identical bytes do not create duplicates; existing different files are never overwritten. JXL/HEIF use PNG display copies for browser compatibility while Favorites retains the selected format. WebP images in the preview, lightbox and original image link use the same file bytes, including Forge's configured metadata. On iPhone, press and hold the preview image to use Safari’s native image menu. Image endpoints support HEAD and byte ranges for native image clients. If Save to Photos fails, open the original image link in the image viewer header to access the original image directly, and use the native browser image menu. The browser contains session renders and is initially empty. It does not scan Forge's output directories.
+Pause finishes a sampler step. Enable Always pause before hiresfix in Settings to stop on the completed base latent before the hiresfix transition; Resume continues into the next pass. Wait until Sending… changes to Pause. The PC now runs every segment through the next intentional pause or completion. You can switch apps, lock your phone, or close the page. Reopening the same address or returning to Safari reconnects to the companion and catches up on progress, previews, renders and checkpoint events. Resume submits the edited remainder. Keep Forge and the companion running. The companion retains the latest run in memory and saves tabs, gallery and checkpoint history on disk. A PC restart or service restart interrupts execution. The dock preview displays the latest decoded denoiser prediction. Render current performs a full VAE decode of a copy of the saved noisy latent and adds the result to the gallery without advancing the sampler or changing its RNG. Remove in the viewer removes only the selected gallery entry without deleting browser renders or manual checkpoints. Save copies the active preview’s original encoded image (including native metadata) to Forge Neo’s manual Save / Favorites directory (outdir_save). Timeline files have a tl- prefix and a full record ID, with -latent for full latent decodes. Repeated saves of identical bytes do not create duplicates; existing different files are never overwritten. JXL/HEIF use PNG display copies for browser compatibility while Favorites retains the selected format. WebP images in the preview, lightbox and original image link use the same file bytes, including Forge's configured metadata. On iPhone, press and hold the preview image to use Safari’s native image menu. Image endpoints support HEAD and byte ranges for native image clients. If Save to Photos fails, open the original image link in the image viewer header to access the original image directly, and use the native browser image menu. The browser contains session renders and is initially empty. It does not scan Forge's output directories.
 
 ## Verify with an actual model
 
@@ -301,25 +319,42 @@ Keep Forge idle with at least four free record slots. Run `python verify.py` fro
 
 Each test spends 75 sampling steps across four jobs. It compares the SHA-256 digest of the final latent from 30 uninterrupted steps with 15 followed by 15 resumed steps, then checks that a second continuation with changed conditioning differs. The test returns a nonzero status on mismatch. A match is specific to that model, environment and configuration. GPU kernels, global callbacks and Forge settings can affect reproducibility. The UI comparison panel also shows the hashes of final results.
 
+## DPM++ 2M
+
+Choose **DPM++ 2M** in Params for the base pass or override the sampler in a Hiresfix node or the Next Hiresfix panel. Leaving the Hiresfix sampler blank inherits the base selection. With this sampler, Automatic uses Karras in Neo. A pass can also use an explicit scheduler.
+
+Timeline preserves the preceding denoiser prediction and its sigma for multistep updates. A paused 2M pass therefore keeps one extra latent-sized prediction in CPU memory. Pausing, adding checkpoints and splitting a pass for CFG edits retain that history. Sigma rewinds and new Hiresfix passes start fresh. The predicted image stays separate from the multistep estimate.
+
+For a live check, use `python verify.py --sampler "DPM++ 2M"` and repeat with `--grouped`. The portability harness accepts the case prefix `dpmpp2m`. These cases are additions to the earlier GPU test results.
+
 ## Implementation and scope
 
 - Target source is [Forge Neo](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo). The bridge registers /rin-timeline/v1 on Forge and uses its normal queue lock. A generated key lives in the user's home directory as .rin-forge-timeline-key. To rotate the bridge key, stop both processes, delete that key file and restart both.
-- One standard SDXL image at a time, Euler or Euler a. Neo processes base prompt schedules and extra networks, including zero-weight LoRAs. Hypernet tags require a registered Forge provider. Timeline resolves manual prompt overrides, hires schedules, CFG and reset tags. Base exports use the master prompts, base CFG and reset information with Forge’s actual model and network hashes. Unsupported extension tags must be removed. Use installed model resources. Select the checkpoint in Forge.
+- One standard SDXL image at a time with Euler, Euler a or DPM++ 2M. Neo processes base prompt schedules and extra networks, including zero-weight LoRAs. Hypernet tags require a registered Forge provider. Timeline resolves manual prompt overrides, hires schedules, CFG and reset tags. Base exports use the master prompts, base CFG and reset information with Forge’s actual model and network hashes. Unsupported extension tags must be removed. Use installed model resources. Select the checkpoint in Forge.
 - Img2img encodes the source with the VAE. Latent hires interpolates the completed base tensor. Named upscalers process the decoded image. Both passes use a strength-adjusted sigma path on the selected schedule and can differ from stock Forge. The graph estimates sigma until the first segment reports the Forge grid. Each processing request incurs conditioning and decoding overhead.
-- Each request builds fresh conditioning. The sampler instance runs Neo's Euler function on successive pairs of sigmas with the absolute step index. The noisy latent after the update is retained separately from the denoiser prediction used for the preview. The prediction is from the last evaluation, so it is only an estimate of the finished image. On resume Forge prepares a normal initial tensor, which is replaced with a copy of the saved latent before the first resumed evaluation. Resume uses the saved tensor.
+- Each request builds fresh conditioning. The sampler instance runs Neo's selected sampling function on successive pairs of sigmas with the absolute step index. The noisy latent after the update is retained separately from the denoiser prediction used for the preview. The prediction is from the last evaluation, so it is only an estimate of the finished image. On resume Forge prepares a normal initial tensor, which is replaced with a copy of the saved latent before the first resumed evaluation. Resume uses the saved tensor.
 - Euler uses zero churn. Euler a uses Neo’s eta, noise multiplier and image RNG after the initial latent draw. Automatic resets share this stream and skip zero-amplitude reset draws. Checkpoints restore the generator state. Match the original Forge RNG source, model, networks and global settings before comparing results.
 - The bridge checks model identity, additional modules, shape and sigma schedule before continuing. A mismatch requires restoring the original setup. Other global settings are not frozen. The companion allows only one active segment. Up to 96 shared records (managed in Panels → Forge memory) are held in RAM. Restarting Forge clears them. Images can preserve settings when Forge metadata is enabled, but cannot restore latent checkpoints.
 - Stop the companion with Ctrl+C. Disable the extension and restart Forge to remove its routes.
 
 ## Local tests
 
-Run `python -m unittest discover -s tests` and `node tests/timeline.js` from this folder. The latter uses a simulated bridge and DOM and calls Python to exercise the companion worker. Use verify.py to test the actual Forge sampler.
+Run `python -m unittest discover -s tests`, `node tests/workspace.js` and `node tests/timeline.js` from this folder. The last command uses a simulated bridge and DOM and calls Python to exercise the companion worker. Use verify.py to test the actual Forge sampler.
+
+## Set sigma
+
+In a noise node, select **Target type → Set sigma** and enter a positive value such as `0.35`. The prompt form is `<reset:12:sigma=0.35>` for the base pass or `<hrreset:12:sigma=0.35>` for the first Hiresfix pass.
+
+At a sampling boundary, a lower or equal target uses the current latent directly. A higher target adds the noise needed to reach the new level. The next model evaluation uses the entered sigma. Timeline scales the remainder of the actual Forge schedule down to zero, keeping later nodes at their scheduled positions. A new sigma reset replaces that scaling. Multistep samplers start fresh history at the change.
+
+At step zero this sets the initial noise scale. At the end of a pass, specify a recovery length, for example `<reset:30:sigma=1.25:steps=8>` on a 30-step pass. The default end-of-pass recovery is six steps. Update and restart both Forge and the companion before using this option.
+
 
 ## Change seed
 
 Use `<seed:12345:0.5>` in the positive prompt to reseed future noise at the halfway position of the original base schedule. Use `<hrseed:4321:8>` in the positive or hires positive prompt for position 8 of hires fix. Integers represent positions, decimals from 0.0 to 1.0 represent fractions rounded to the nearest position. Each node fires once per pass. Use + Node → Change seed to insert a tag or tap its button to edit it.
 
-Seeds range from 0 through 4294967295. The initial image seed stays unchanged. Euler a draws from the new stream beginning with the next stochastic step. Euler only shows a difference on a later noise injection. Automatic independent reset seeds derive from the active seed and event position. Shared mode consumes the current stream. An explicit injection seed overrides either for that reset. Use the ordering arrows when two events share a position. Hires starts a separate stream. Checkpoints preserve the stream and any pending changes.
+Seeds range from 0 through 4294967295. The initial image seed stays unchanged. Euler a draws from the new stream beginning with the next stochastic step. Euler and DPM++ 2M only show a difference on a later noise injection. Automatic independent reset seeds derive from the active seed and event position. Shared mode consumes the current stream. An explicit injection seed overrides either for that reset. Use the ordering arrows when two events share a position. Hires starts a separate stream. Checkpoints preserve the stream and any pending changes.
 
 ## Custom nodes
 

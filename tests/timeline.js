@@ -4,6 +4,11 @@ const nodes={}
 global.document=Object.assign(node(),{body:node(),documentElement:node(),querySelector(k){return nodes[k]??=node()},createElement:node})
 global.window=global;global.matchMedia=()=>({matches:true,addEventListener(){}});global.innerHeight=740;global.innerWidth=390;global.addEventListener=()=>{};global.requestAnimationFrame=()=>{};global.ResizeObserver=class{observe(){}}
 global.localStorage={getItem(){return null},setItem(){}}
+global.TimelineStorage={open:async()=>({
+ async load(){return {gallery:[],saves:{}}},
+ finishMigration(){},
+ async save(text){global.savedWorkspace=JSON.parse(text)}
+})}
 global.Image=class{set src(v){this.width=864;this.height=488;this.onload()}}
 global.MutationObserver=global.ResizeObserver;global.Element=class{}
 global.alert=console.log
@@ -44,7 +49,7 @@ workflowRequest=async request=>{
   jobs=simulation.jobs;records=simulation.records
   return {id:request.id}
  }
- return simulation.state
+ return simulation?.state||{status:"missing"}
 }
 imageBytes=async(src)=> {if(!src)throw Error('Choose an img2img source image first.');return 'xxx'}
 const displayError=failLive
@@ -56,6 +61,7 @@ function testWorkflow(text=testSample){
  draw()
 }
 ;(async()=>{
+ await timelineReady
  const beforeUpload=global.fetch, beforeMetadataReader=global.FileReader
  const file={size:40000}, originalBytes=new ArrayBuffer(file.size), uploadStatus=[]
  new Uint8Array(originalBytes)[0]=42
@@ -199,6 +205,84 @@ function testWorkflow(text=testSample){
  if(!promptEditing)throw Error('Visible keyboard failed to hide the dock')
  window.visualViewport.height=740;updateViewport()
  if(promptEditing)throw Error('Dismissed keyboard left the dock hidden')
+ // Retry only an ordinary touch tap after dismissal without a blur.
+ {
+ const promptField=$('#masterPrompt'),handlers=promptField.listeners
+ const oldFocus=promptField.focus,oldBlur=promptField.blur,oldSelection=promptField.setSelectionRange
+ const touch={pointerType:'touch',button:0,isPrimary:true,clientX:13,clientY:35}
+ const tapPrompt=(event=touch)=>{handlers.pointerdown(event);handlers.click({detail:1})}
+ let retries=0,refocuses=0
+ promptField.disabled=false;promptField.selectionStart=promptField.selectionEnd=4
+ promptField.scrollTop=25;promptField.scrollLeft=1
+ promptField.blur=()=>{
+  assert(retryingPromptFocus)
+  retries++;document.activeElement=null;handlers.blur()
+  promptField.selectionStart=promptField.selectionEnd=0;promptField.scrollTop=0
+ }
+ promptField.focus=opts=>{assert(opts.preventScroll);refocuses++;document.activeElement=promptField;handlers.focus()}
+ promptField.setSelectionRange=(a,b)=>{promptField.selectionStart=a;promptField.selectionEnd=b}
+ window.visualViewport.height=430;tapPrompt()
+ window.visualViewport.height=740
+ handlers.pointerdown(touch);handlers.pointercancel();handlers.click({detail:1})
+ handlers.pointerdown(touch);handlers.pointermove({...touch,clientY:75});handlers.click({detail:1})
+ handlers.pointerdown(touch);handlers.click({detail:2})
+ tapPrompt({...touch,pointerType:'mouse'})
+ handlers.compositionstart();tapPrompt();handlers.compositionend()
+ promptField.selectionEnd=7;tapPrompt();promptField.selectionEnd=4
+ promptField.readOnly=true;tapPrompt();promptField.readOnly=false
+ assert.equal(retries,0)
+ tapPrompt()
+ assert.equal(retries,1);assert.equal(refocuses,1)
+ assert.equal(promptField.selectionStart,4);assert.equal(promptField.scrollTop,25)
+ assert(!retryingPromptFocus)
+ tapPrompt();assert.equal(retries,1,'Allow time for the keyboard to open')
+ document.activeElement=null;tapPrompt()
+ assert.equal(refocuses,2);assert.equal(retries,1)
+ // Hires is a view of the same textarea. Switching must focus it in
+ // the gesture itself, including when the inherited text is identical.
+ document.activeElement=null
+ const hiresButton=$('#hiresMode'),negativeButton=$('#negativeMode')
+ hiresButton.onclick(touch)
+ assert.equal(currentMasterKey(),'hrpositive')
+ assert.equal(document.activeElement,promptField)
+ assert.equal(config.master.hrpositive,null)
+ assert.equal(refocuses,3)
+ window.visualViewport.height=430
+ let retained=false
+ negativeButton.onpointerdown({...touch,preventDefault(){retained=true}})
+ assert(retained)
+ negativeButton.onclick(touch)
+ assert.equal(currentMasterKey(),'hrnegative')
+ assert.equal(refocuses,3)
+ assert.equal(retries,1)
+ promptField.value='hires only';handlers.input()
+ window.visualViewport.height=740
+ negativeButton.onclick(touch)
+ assert.equal(currentMasterKey(),'hrpositive')
+ assert.equal(config.master.hrnegative,'hires only')
+ assert.equal(masterText('negative'),'')
+ assert.equal(retries,2)
+ assert.equal(refocuses,4)
+ document.activeElement=null
+ handlers.click({isTrusted:true,detail:1,pointerType:'touch'})
+ assert.equal(document.activeElement,promptField)
+ assert.equal(refocuses,5)
+ document.activeElement=null
+ running=true;hiresButton.onclick(touch);running=false
+ assert.equal(refocuses,5)
+ config.master.hrnegative=null
+ changePromptMode('hires')
+ assert.equal(refocuses,5,'Programmatic switches must not open the keyboard')
+ document.activeElement=promptField
+ window.visualViewport.height=430
+ hiresButton.onclick(touch)
+ assert.equal(currentMasterKey(),'positive')
+ assert.equal(refocuses,5)
+ window.visualViewport.height=740
+ promptField.focus=oldFocus;promptField.blur=oldBlur;promptField.setSelectionRange=oldSelection
+ promptField.scrollTop=0
+ console.log('Touch keyboard retry preserves caret, skips active keyboard, gestures, selection and IME')
+ }
  // A pre-existing page zoom plus real keyboard occlusion must not
  // resize the layout to the reduced visual viewport width.
  const rootStyle=document.documentElement.style,oldSetProperty=rootStyle.setProperty,viewportCSS={}
@@ -509,14 +593,14 @@ function testWorkflow(text=testSample){
  const savedGet=localStorage.getItem,savedSet=localStorage.setItem,savedRemove=localStorage.removeItem,storage=new Map()
  localStorage.getItem=k=>storage.get(k)||null;localStorage.setItem=(k,v)=>storage.set(k,v);localStorage.removeItem=k=>storage.delete(k)
  persistSaves()
- let loadedId=loadSaves()
+ let loadedId=loadSaves(copyState(savedWorkspace.saves))
  loadTabState(workspaceTabs.find(t=>t.id===loadedId))
  await run()
  if(!paused||activeStep!==9||tabCheckpoints().length!==2)throw Error('Loaded configuration did not capture both scheduled checkpoints')
  const firstTwo=tabCheckpoints().map(c=>[c.id,JSON.stringify(c.state),c.state.config._live.id])
  if(firstTwo[0][2]===firstTwo[1][2])throw Error('Scheduled checkpoints share an incorrect latent')
  // A second page reload at the pause, then resume while disconnected.
- persistSaves();loadedId=loadSaves();loadTabState(workspaceTabs.find(t=>t.id===loadedId))
+ persistSaves();loadedId=loadSaves(copyState(savedWorkspace.saves));loadTabState(workspaceTabs.find(t=>t.id===loadedId))
  document.visibilityState='hidden';await run()
  document.visibilityState='visible';remoteReady=false;remoteOffset=0
  await syncRemote()
@@ -601,13 +685,29 @@ function testWorkflow(text=testSample){
  inputFields.forEach(el=>el.onchange())
  if($('#hiresFields').innerHTML!==formMarkup||draft.steps!==7||draft.cfg!==4||draft.strength!==.2||draft.scale!==1.2||draft.upscaler!=='Latent (nearest-exact)')throw Error('Next hires edits lost or form rebuilt')
  $('#hiresFields').querySelectorAll=oldFields
+ assert(formMarkup.includes('nextHSampler')&&formMarkup.includes('nextHScheduler')&&formMarkup.includes('rollNextHiresSeed'))
+ assert.equal(draft.sampler,undefined)
+ assert.equal(draft.scheduler,undefined)
+ $('#nextHSeed').disabled=false
+ $('#rollNextHiresSeed').onclick()
+ assert.equal(draft.seed,-1)
+ for(const [label,value] of [['Sampler','Euler'],['Scheduler','Karras'],['Seed','0']]){
+  const input=$('#nextH'+label);input.value=value;input.onchange()
+ }
  const previousJobs=jobs.length,previousGallery=gallery.length,seedBefore=config.seed,checkpointBefore=tabCheckpoints().length
  await hiresNow()
  if(stages.length!==3||activeStage!==2||activeStep!==firstHiresStep+7||jobs.length!==previousJobs+1)throw Error('Repeated hires pass')
  if(jobs.at(-1).route.sourceId!==firstHires||jobs.at(-1).parent!==null||jobs.at(-1).config.cfg_scale!==4||jobs.at(-1).route.strength!==.2||jobs.at(-1).route.upscaler!=='Latent (nearest-exact)'||jobs.at(-1).config.width!==Math.round(records.find(r=>r.id===firstHires).width*draft.scale/8)*8)throw Error('Repeated hires source/settings')
  if(JSON.stringify(stages[1])!==firstHiresSettings||config.seed!==seedBefore||tabCheckpoints().length!==checkpointBefore)throw Error('Repeated hires modified history')
  if(gallery.length!==previousGallery+1||gallery[0].spec.record!==config._live.id||gallery[1].spec.record!==firstHires||$('#hiresNow').disabled)throw Error('Repeated hires gallery')
+ assert.equal(jobs.at(-1).config.sampler_name,'Euler')
+ assert.equal(jobs.at(-1).config.scheduler,'Karras')
+ assert.equal(jobs.at(-1).config.seed,0)
+ assert(masterText('positive').includes(':sampler=Euler:scheduler=Karras:seed=0>'))
  const secondHires=config._live.id,limit=nextHiresScaleLimit(),thirdDraft=hiresDraft()
+ assert.equal(thirdDraft.seed,undefined)
+ assert.equal(thirdDraft.sampler,undefined)
+ assert.equal(thirdDraft.scheduler,undefined)
  if(thirdDraft.scale>limit||thirdDraft.steps!==7)throw Error('Safe next hires settings')
  await hiresNow()
  if(activeStage!==3||jobs.at(-1).route.sourceId!==secondHires||jobs.at(-1).config.width>2048||jobs.at(-1).config.height>2048||gallery[1].spec.record!==secondHires)throw Error('Third hires pass')
@@ -799,6 +899,207 @@ function testWorkflow(text=testSample){
  importMeta(taggedMeta)
  if(stages.length!==3||stages[2].steps!==10||stages[2].nodes.filter(n=>n.type==='seed'||n.type==='noise').length!==2)throw Error('Metadata round trip')
  console.log('Portable tag import, standalone schedule parity, completed-image metadata round-trip passed')
+ // New must commit the textarea even if the mobile browser has not yet
+ // dispatched input/blur for the final edit.
+ importMeta('old prompt [old schedule:0.5]\\nNegative prompt: old negative\\nSteps: 8, Sampler: Euler a, CFG scale: 5, Seed: 123, Size: 736x432')
+ await run()
+ const oldPromptImage=gallery.find(g=>g.spec.render&&g.state.config.master.positive.includes('old prompt'))
+ const oldPromptState=JSON.stringify(oldPromptImage)
+ $('#masterPrompt').value='new prompt [new schedule:0.5] <seed:456:4>'
+ const editedJobs=jobs.length
+ await startNew()
+ assert.equal(jobs[editedJobs].config.prompt,'new prompt [new schedule:0.5]')
+ assert.equal(masterText('positive'),'new prompt [new schedule:0.5] <seed:456:4>')
+ assert(plan.some(e=>e.node?.type==='seed'&&e.node.value===456))
+ assert(packages.some(p=>p.text.includes('new schedule'))&&!packages.some(p=>p.text.includes('old schedule')))
+ assert.equal(JSON.stringify(oldPromptImage),oldPromptState)
+ assert(gallery.some(g=>g.spec.render&&g.spec.metadata.includes('new prompt')))
+ // Normal input/blur edits, and a negative prompt left uncommitted,
+ // must both reach the PC manifest and the saved recipe.
+ $('#masterPrompt').value='another prompt [last schedule:0.25]'
+ $('#masterPrompt').listeners.input()
+ $('#masterPrompt').listeners.blur()
+ changePromptMode('negative')
+ $('#masterPrompt').value='new negative'
+ const negativeJobs=jobs.length
+ await startNew()
+ assert.equal(jobs[negativeJobs].config.prompt,'another prompt [last schedule:0.25]')
+ assert.equal(jobs[negativeJobs].config.negative_prompt,'new negative')
+ assert.equal(masterText('negative'),'new negative')
+ // A prompt-defined new Hiresfix recipe is valid even if the old image
+ // already finished its original hires pass.
+ importMeta('base <hr1fix:1.5:0.25:4:5>\\nSteps: 8, Sampler: Euler a, Seed: 123, Size: 736x432')
+ await run()
+ $('#masterPrompt').value='new base <hr1fix:1.25:0.4:6:7>'
+ const hiresJobs=jobs.length
+ await startNew()
+ assert.equal(jobs[hiresJobs].config.prompt,'new base')
+ assert.equal(stages[1].steps,6)
+ assert.equal(stages[1].cfg,7)
+ assert.equal(stages[1].scale,1.25)
+ console.log('New commits latest prompt text and scheduled nodes without modifying the original render')
+ // Exact reported workflow: finish image, Reset, edit text, New.
+ importMeta('first [old jacket:0.25] [old shoes::0.75]\\nSteps: 12, Sampler: Euler a, CFG scale: 5, Seed: 123, Size: 736x432')
+ await run()
+ const priorResetImage=gallery.find(g=>g.spec.render&&g.state.config.master.positive.includes('old jacket'))
+ const priorResetSnapshot=JSON.stringify(priorResetImage)
+ $('#resetBtn').onclick()
+ assert.equal(cursor,0)
+ assert(!config._live)
+ $('#masterPrompt').value='second [new hat:0.5] [new boots::0.9]'
+ $('#masterPrompt').listeners.input()
+ $('#masterPrompt').listeners.blur()
+ assert.equal(masterText('positive'),'second [new hat:0.5] [new boots::0.9]')
+ assert(plan.filter(e=>e.type==='prompt').every(e=>packages.some(p=>p.id===e.node.pkg&&p.body.startsWith('new'))))
+ const resetEditJobs=jobs.length
+ await $('#newBtn').onclick()
+ assert(jobs.slice(resetEditJobs).length>0)
+ assert(jobs.slice(resetEditJobs).every(j=>j.config.prompt==='second [new hat:0.5] [new boots::0.9]'))
+ assert.equal(JSON.stringify(priorResetImage),priorResetSnapshot)
+ assert(gallery.some(g=>g.spec.render&&g.spec.metadata.includes('second [new hat:0.5] [new boots::0.9]')))
+ // A delayed checkpoint verification must never restore the old prompt
+ // over a reset draft after the user starts typing.
+ const liveBeforeReset=apiLive
+ let resolveOldRestore
+ apiLive=d=>d?liveBeforeReset(d):new Promise(resolve=>{resolveOldRestore=resolve})
+ const pendingOldRestore=restoreGalleryImage(priorResetImage.id)
+ assert(resolveOldRestore)
+ $('#resetBtn').onclick()
+ $('#masterPrompt').value='third [fresh coat:0.25]'
+ $('#masterPrompt').listeners.input()
+ resolveOldRestore({records})
+ assert.equal(await pendingOldRestore,false)
+ apiLive=liveBeforeReset
+ assert.equal(masterText('positive'),'third [fresh coat:0.25]')
+ assert.equal(cursor,0)
+ // Editing a timeline schedule node rewrites the visible prompt and the
+ // exact prompt submitted in the next generation, rather than a stale cache.
+ const freshNode=plan.find(e=>e.type==='prompt'&&e.stage===0)
+ assert(freshNode)
+ const freshPackage=packages.find(p=>p.id===freshNode.node.pkg)
+ const nodeEditDialog=dialog
+ dialog=()=>{}
+ pkgDialog(freshPackage.id)
+ dialog=nodeEditDialog
+ $('#pName').value=freshPackage.name
+ $('#pText').value='edited blue coat'
+ $('#save').onclick()
+ assert.equal(masterText('positive'),'third [edited blue coat:0.25]')
+ assert.equal($('#masterPrompt').value,masterText('positive'))
+ assert(packages.some(p=>p.body==='edited blue coat')&&!packages.some(p=>p.body==='fresh coat'))
+ const editedNode=plan.find(e=>e.type==='prompt'&&e.stage===0)
+ assert(editedNode&&describe(editedNode).join(' ').includes('edited blue coat'))
+ const editedNodeJobs=jobs.length
+ await $('#newBtn').onclick()
+ assert(jobs.slice(editedNodeJobs).length>0)
+ assert(jobs.slice(editedNodeJobs).every(j=>j.config.prompt==='third [edited blue coat:0.25]'))
+ $('#resetBtn').onclick()
+ removeTimelineEvent(plan.find(e=>e.type==='prompt'&&e.stage===0))
+ assert.equal(masterText('positive').trim(),'third')
+ assert.equal($('#masterPrompt').value,masterText('positive'))
+ assert(!plan.some(e=>e.type==='prompt'))
+ // Recompilation must derive schedules from the current source rather than
+ // reusing cached packages from an older draft/snapshot.
+ config.master.positive='fourth [final coat:0.5]'
+ compile();renderPackages()
+ assert(plan.some(e=>e.type==='prompt'&&packages.find(p=>p.id===e.node.pkg)?.body==='final coat'))
+ assert(!packages.some(p=>p.body==='edited blue coat'))
+ const rebuiltJobs=jobs.length
+ await $('#newBtn').onclick()
+ assert(jobs.slice(rebuiltJobs).length>0)
+ assert(jobs.slice(rebuiltJobs).every(j=>j.config.prompt==='fourth [final coat:0.5]'))
+ console.log('Reset followed by direct prompt edits and New uses the updated schedules')
+ console.log('Schedule node edit/delete and recompilation synchronize text, nodes and submitted jobs')
+ // Empty Hires fields follow their corresponding regular prompt, including
+ // schedules. Check the resolved second pass as well as the editor.
+ importMeta('oak [grain:1.5]\\nNegative prompt: blur\\nSteps: 12, Sampler: Euler a, Seed: 123, Size: 736x432, Hires upscale: 1.5, Hires steps: 10, Denoising strength: 0.25, Hires prompt: "   ", Hires negative prompt: "custom negative"')
+ assert.equal(config.master.hrpositive,null)
+ assert.equal(masterText('hrpositive'),masterText('positive'))
+ assert.equal(masterText('hrnegative'),'custom negative')
+ changePromptMode('hires')
+ const hiresInput=$('#masterPrompt')
+ assert.equal(hiresInput.value,masterText('positive'))
+ hiresInput.value='separate';hiresInput.listeners.input()
+ assert.equal(masterText('hrpositive'),'separate')
+ hiresInput.value='';hiresInput.listeners.input()
+ assert.equal(hiresInput.value,'')
+ assert.equal(masterText('hrpositive'),masterText('positive'))
+ assert(packages.some(p=>p.key==='hrpositive'&&p.body==='grain'))
+ hiresInput.listeners.blur()
+ assert.equal(hiresInput.value,masterText('positive'))
+ changePromptMode('negative')
+ hiresInput.value='   ';hiresInput.listeners.input()
+ assert.equal(masterText('hrnegative'),'blur')
+ const inheritStart=jobs.length
+ await $('#newBtn').onclick()
+ const inheritJobs=jobs.slice(inheritStart).filter(j=>j.config.steps===10)
+ assert(inheritJobs.length>=2)
+ assert.equal(inheritJobs[0].config.prompt,'oak')
+ assert.equal(inheritJobs.at(-1).config.prompt,'oak grain')
+ assert(inheritJobs.every(j=>j.config.negative_prompt==='blur'))
+ assert(!('Hires prompt' in exportRecipe(1,12).fields))
+ assert(!('Hires negative prompt' in exportRecipe(1,12).fields))
+ $('#resetBtn').onclick()
+ setMaster('positive','maple')
+ setMaster('negative','noise')
+ assert.equal(masterText('hrpositive'),masterText('positive'))
+ assert.equal(resolveText('hrpositive',stages[1],0),'maple')
+ assert.equal(masterText('hrnegative'),'noise')
+ config.master.hrpositive='';config.master.hrnegative='  '
+ ensureMasters()
+ assert.equal(config.master.hrpositive,null)
+ assert.equal(config.master.hrnegative,null)
+ console.log('Blank Hires fields follow regular prompts across edits, imports, saved state and New')
+ // The New prompt popup can change polarity without replacing the draft.
+ {
+  const savedDialog=dialog,previousPause=uiSettings.pauseBeforeHires
+  let html
+  dialog=value=>{html=value}
+  const openPrompt=()=>{ $('#galleryContext3').onclick();assert(html.includes('id="pNegative"')) }
+  const toggleNegative=value=>{ $('#pNegative').checked=value;$('#pNegative').onchange() }
+  importMeta('scene\\nNegative prompt: blur\\nSteps: 12, Sampler: Euler a, Seed: 123, Size: 736x432')
+  openPrompt()
+  assert.equal($('#pNegative').checked,false)
+  $('#pText').value='extra noise';$('#pName').value='Noise'
+  toggleNegative(true)
+  assert.equal($('#pTextLabel').textContent,'Negative prompt')
+  assert.equal($('#pText').value,'extra noise')
+  $('#save').onclick()
+  assert.equal(masterText('positive'),'scene')
+  assert.equal(masterText('negative'),'blur,\\n[extra noise:0.0]')
+  assert.equal(currentMasterKey(),'negative')
+  const added=packages.find(p=>p.key==='negative'&&p.body==='extra noise')
+  assert(added?.negative&&added.name==='Noise')
+  assert(plan.some(e=>e.type==='prompt'&&e.node.pkg===added.id))
+  pkgDialog(added.id);assert(!html.includes('id="pNegative"'))
+  openPrompt();assert.equal($('#pNegative').checked,true)
+  toggleNegative(false)
+  $('#pText').value='green';$('#pName').value='';$('#save').onclick()
+  assert.equal(masterText('positive'),'scene,\\n[green:0.0]')
+  const segments=(await buildWorkflow()).ops.filter(o=>o.type==='segment')
+  assert(segments.length&&segments.every(o=>o.config.negative_prompt.includes('[extra noise:0.0]')&&!o.config.prompt.includes('extra noise')))
+  uiSettings.pauseBeforeHires=true
+  for(const independent of [true,false]){
+   importMeta('scene\\nNegative prompt: blur\\nSteps: 12, Sampler: Euler a, Seed: 123, Size: 736x432, Hires upscale: 1.5, Hires steps: 10, Denoising strength: 0.25'+(independent?', Hires negative prompt: "fog"':''))
+   await run()
+   assert(paused&&plan[cursor].type==='hires')
+   const base=masterText('positive')
+   openPrompt();toggleNegative(true)
+   assert.equal($('#pTextLabel').textContent,'Negative hires prompt')
+   assert.equal($('#pRows').innerHTML.includes('Base pass'),!independent)
+   $('#pText').value='glare';$('#pName').value='';$('#save').onclick()
+   assert.equal(currentMasterKey(),'hrnegative')
+   assert.equal(masterText('positive'),base)
+   assert.equal(config.master.hrpositive,null)
+   if(independent)assert.equal(masterText('negative'),'blur')
+   else assert.equal(config.master.hrnegative,null)
+   assert(masterText('hrnegative').includes('[glare:1.0]'))
+   const hiresSegment=(await buildWorkflow(true)).ops.find(o=>o.type==='segment')
+   assert(hiresSegment.config.negative_prompt.includes('glare')&&!hiresSegment.config.prompt.includes('glare'))
+  }
+  dialog=savedDialog;uiSettings.pauseBeforeHires=previousPause
+  console.log('New prompt polarity, negative schedules and inherited/independent Hires targets passed')
+ }
  // Only checkpoints and renders survive in gallery history. Ordinary
  // preview boundaries must not create thumbnails, even across reconnection.
  importMeta('forest\\nNegative prompt: blur\\nSteps: 12, Sampler: Euler a, CFG scale: 5, Seed: 123, Size: 736x432')
@@ -1003,7 +1304,7 @@ function testWorkflow(text=testSample){
  registerSeed(coverSeed)
  assert(seedOrder.length===5&&seedOrder[0]===oldKey)
  localStorage.getItem=k=>storage.get(k)||null;localStorage.setItem=(k,v)=>storage.set(k,v)
- persistSaves();seedOrder=[];loadSaves();migrateSeedTabs()
+ persistSaves();seedOrder=[];loadSaves(copyState(savedWorkspace.saves));migrateSeedTabs()
  assert(seedOrder.join(',')===[oldKey,coverSeed,'101','102','103'].join(','))
  registerSeed('104')
  assert(!seedGallery(oldKey).length&&!workspaceTabs.some(t=>tabSeed(t)===oldKey))
@@ -1021,12 +1322,12 @@ function testWorkflow(text=testSample){
  assert(seedOrder.join(',')===chronological)
  renderWorkspaceTabs()
  assert($('#tabStrip').innerHTML.indexOf('data-seed-tab="102"')<$('#tabStrip').innerHTML.indexOf('data-seed-tab="9876"'))
- pinnedSeeds.clear();loadSaves();migrateSeedTabs()
+ pinnedSeeds.clear();loadSaves(copyState(savedWorkspace.saves));migrateSeedTabs()
  assert(displayedSeedOrder().join(',')==='102,104,9876,103,105')
  toggleSeedPin('102');toggleSeedPin('104')
  assert(displayedSeedOrder().join(',')===chronological)
  toggleSeedPin(coverSeed)
- pinnedSeeds.clear();loadSaves();migrateSeedTabs()
+ pinnedSeeds.clear();loadSaves(copyState(savedWorkspace.saves));migrateSeedTabs()
  assert(pinnedSeeds.has(coverSeed)&&seedTabMarkup(coverSeed).includes('seed-pin'))
  registerSeed('106')
  assert(seedOrder.join(',')==='9876,103,104,105,106')
@@ -1049,7 +1350,7 @@ function testWorkflow(text=testSample){
  deleteSeed(coverSeed)
  assert(branchID==='sibling'&&seedKey(config.seed)==='109'&&!seedGallery(coverSeed).length&&!pinnedSeeds.size)
  deleteSeed('109')
- loadSaves();migrateSeedTabs()
+ loadSaves(copyState(savedWorkspace.saves));migrateSeedTabs()
  assert(!seedOrder.length&&!config._live&&seedKey(config.seed)===null&&!previewSpec)
  console.log('Seed pin persistence, capacity, unpin, protected jobs and deleting inactive, selected and last tabs passed')
 
@@ -1361,7 +1662,9 @@ function testWorkflow(text=testSample){
  assert(gallery.length===2&&!gallery.some(galleryRestorable)&&protectedRecords().includes(diskId))
  assert(seedTabMarkup('101').includes(imagePath(diskId,true)))
  reconcileImages([],[{id:diskId,decoded:true}])
- assert(gallery.length===1&&gallery[0].id==='disk-output')
+ assert(gallery.length===2&&gallery[0].imageMissing&&!gallery[1].imageMissing)
+ reconcileImages(inventory.records,inventory.images)
+ assert(!gallery[0].imageMissing)
  apiLive=savedDiskApi
  console.log('Disk-only checkpoint and render survive restart without claiming latent availability')
 })().catch(e=>{console.error(e);process.exitCode=1})

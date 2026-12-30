@@ -8,6 +8,14 @@ for(const plugin of window.timelineNodes||[]){
 }
 const passPrefix=si=>si?'hr'+(si===1?'':si):''
 function tagPass(kind){let m=kind.match(/^hr(\d*)/i);return m?Number(m[1]||1):0}
+const samplingChoices={sampler:['Euler','Euler a','DPM++ 2M'],scheduler:['Automatic','Karras','Exponential','Normal','Simple','SGM Uniform']}
+function passSampler(st){return st.sampler||config.sampler}
+function passScheduler(st){return st.scheduler||config.scheduler}
+// Keep Automatic in exported metadata. Neo uses Karras for DPM++ 2M.
+function estimatedScheduler(st){
+ const scheduler=passScheduler(st)
+ return scheduler==='Automatic'&&passSampler(st)==='DPM++ 2M'?'Karras':scheduler
+}
 function hiresTags(text){
  return [...maskPromptComments(text).matchAll(/<hr(\d*)fix\s*:\s*([^<>]*)>/gi)].map(m=>{
   const index=Number(m[1]||1),parts=m[2].split(':').map(x=>x.trim()),[scale,strength,steps,cfg]=parts.slice(0,4).map(Number)
@@ -16,7 +24,8 @@ function hiresTags(text){
   for(const part of parts.slice(4)){
    const [key,...rest]=part.split('='),v=rest.join('=')
    if(key==='upscaler'&&v)result.upscaler=decodeURIComponent(v)
-   else if(key==='seed'&&/^\d+$/.test(v)&&Number(v)<=4294967295)result.seed=Number(v)
+   else if((key==='sampler'||key==='scheduler')&&samplingChoices[key].includes(decodeURIComponent(v)))result[key]=decodeURIComponent(v)
+   else if(key==='seed'&&validSeedOption(v))result.seed=Number(v)
    else throw Error('Invalid Hiresfix option: '+part)
   }
   return result
@@ -27,7 +36,7 @@ function withoutHiresTags(text){
  for(const m of matches.reverse())text=text.slice(0,m.index)+text.slice(m.index+m[0].length)
  return text
 }
-function canonicalHiresTag(st,index){return '<hr'+index+'fix:'+ [st.scale,st.strength,st.steps,st.cfg].join(':')+':upscaler='+encodeURIComponent(st.upscaler||'Latent')+(st.seed==null?'':':seed='+st.seed)+'>'}
+function canonicalHiresTag(st,index){return '<hr'+index+'fix:'+ [st.scale,st.strength,st.steps,st.cfg].join(':')+':upscaler='+encodeURIComponent(st.upscaler||'Latent')+(st.sampler?':sampler='+encodeURIComponent(st.sampler):'')+(st.scheduler?':scheduler='+encodeURIComponent(st.scheduler):'')+(st.seed==null?'':':seed='+st.seed)+'>'}
 function portablePrompt(text,through=stages.length-1){
  const clean=withoutHiresTags(text).replace(/<hr(\d+)(?:reset|rewind|cfg|seed|lumrange)\s*:[^<>]*>/gi,(tag,n)=>Number(n)>through?'':tag)
  // The legacy unnumbered hires instructions belong to pass one.
@@ -64,7 +73,10 @@ function applyHiresTags(text,{initial=false}={}){
   }
   const st=existing||stage(t.index===1?'Hiresfix':'Hiresfix '+t.index,t.steps,t.cfg,t.strength,t.scale),old=st.steps
   for(const k of ['scale','strength','steps','cfg','upscaler'])st[k]=t[k]
-  if(t.seed==null)delete st.seed;else st.seed=t.seed
+  for(const key of ['seed','sampler','scheduler']){
+   if(t[key]==null)delete st[key]
+   else st[key]=t[key]
+  }
   for(const n of st.nodes)if(n.clock==='scheduler')n.at=n.type==='render'&&n.at===old?st.steps:clamp(n.at,0,st.steps)
   stages[t.index]=st
  }
@@ -157,9 +169,9 @@ function applyEffects(e,ctx,effects){
   if(e.node.setting==='cfg')ctx.cfg=e.node.value
   else ctx.overrides[e.node.package]=e.node.value==='on'
  }
- if(e.type==='noise'&&e.target<e.p){
+ if(e.type==='noise'&&(e.target<e.p||e.direct)){
   const explicit=e.node.noiseSeed!=null&&e.node.noiseSeed!==''&&e.node.noiseSeed!=='auto'
-  c._reset={fromBase:!explicit&&c._noiseSeed==null,autoSeed:!explicit,target:e.target,beforeSeed:c._reseed,seed:injectionSeed(e,c),mode:explicit&&e.node.mode==='shared'?'exact':e.node.mode}
+  c._reset={noiseSource:!explicit?c._noiseSeed:undefined,fromBase:!explicit&&c._noiseSeed==null,autoSeed:!explicit,target:e.target,beforeSeed:c._reseed,seed:injectionSeed(e,c),mode:explicit&&e.node.mode==='shared'?'exact':e.node.mode}
   delete c._reseed
  }
  if(e.type==='hires'){
@@ -173,23 +185,20 @@ function clearPassNodes(){
 
 const $=s=>document.querySelector(s), uid=()=>Math.random().toString(36).slice(2,10), clamp=(x,a,b)=>Math.max(a,Math.min(b,x)), esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const blankMetadata='Steps: 30, Sampler: Euler a, Schedule type: Automatic, CFG scale: 6, Seed: -1, Size: 864x488';
-let config, stages, packages, raw=blankMetadata, imported={}, plan=[], rows=[], total=0, cursor=0, running=false, paused=false, timer=null, pauseRequested=false, doneEvents=new Set(), overrides={}, liveCfg=null, lastPreview=null, activeStep=0, activeStage=0;
+let config, stages, packages, raw=blankMetadata, imported={}, plan=[], rows=[], total=0, cursor=0, running=false, paused=false, pauseRequested=false, doneEvents=new Set(), overrides={}, liveCfg=null, activeStep=0, activeStage=0;
 let gallery=[], gallerySelected=null;
 // Old versions kept the first ordinary preview of each generation as a
 // gallery item. Keep step-zero slots until their first checkpoint or render arrives.
 function galleryHistoryEntries(items){
- return items.filter(g=>isStartingSlot(g)||g?.spec?.record&&g.src&&(g.checkpointId||g.spec.render===true)).slice(0,96)
+ return items.filter(g=>g.pending||g.checkpointId||g.spec?.render!==false)
 }
-try{
- const saved=JSON.parse(localStorage.getItem('timeline-gallery-v1')||'[]')
- gallery=galleryHistoryEntries(saved)
- if(gallery.length!==saved.length)try{localStorage.setItem('timeline-gallery-v1',JSON.stringify(gallery))}catch{}
-}catch{gallery=[]}
-let galleryStorageFailed=false,galleryRevision=0
+let galleryRevision=0,workspaceStorage=null,savedTabId=null,saveRetry=null,saveSequence=0
+let workspaceLoading=true,workspaceError=false
 function storeGallery(){
  galleryRevision++
- try{localStorage.setItem('timeline-gallery-v1',JSON.stringify(gallery));galleryStorageFailed=false}
- catch{if(!galleryStorageFailed){galleryStorageFailed=true;failLive(Error('Gallery storage is full. New gallery checkpoints remain available until this page is closed.'))}}
+ // Gallery updates can occur inside a temporary background replay. Capture
+ // the combined snapshot only after the active editor has been restored.
+ scheduleWorkspaceSave()
 }
 function galleryState(item){
  const state=item?.state
@@ -215,7 +224,8 @@ function insertGalleryItem(item){
   item.id=slot.id;item.created=slot.created;item.branchTab=slot.branchTab
   gallery[gallery.indexOf(slot)]=item
  }else{
-  gallery.unshift(item);gallery.sort((a,b)=>b.created-a.created);gallery=gallery.slice(0,96)
+  gallery.unshift(item);gallery.sort((a,b)=>b.created-a.created)
+  if(!workspaceLoading)gallery=gallery.slice(0,96)
  }
  storeGallery()
 }
@@ -292,7 +302,7 @@ function restoreArchived(item){
  workspaceTabs.push(tab);loadTabState(tab,{skipPause:true})
 }
 let checkpoints=[], branches=[], branchName='Original', branchID=uid(), latentKey=0, lastNoiseSeed=null, previewSpec=null, workspaceTabs=[], saveTimer=null, workspaceReady=false;
-const CP_STORAGE='forge-timeline-checkpoints-v1';
+
 function copyState(x){return JSON.parse(JSON.stringify(x))}
 function tabCheckpoints(id=branchID){return checkpoints.filter(c=>c.ownerTabId===id)}
 function copyTabCheckpoints(sourceId,targetId,targetName,selectedId=null){
@@ -316,8 +326,48 @@ function migrateCheckpointOwners(activeId){
   let clone=copyState(original);clone.id=uid();clone.ownerTabId=tab.id;clone.state.branchID=tab.id;clone.state.branchName=tab.name;checkpoints.push(clone);tab.checkpointId=clone.id;
  }
 }
-function loadSaves(){try{let x=JSON.parse(localStorage.getItem(CP_STORAGE)||'{}');workspaceKey=x.workspaceKey||workspaceKey;seedOrder=Array.isArray(x.seedOrder)?x.seedOrder.map(seedKey).filter(k=>k!==null):[];seedFocus=x.seedFocus||{};pinnedSeeds=new Set(seedOrder.filter(k=>Array.isArray(x.pinnedSeeds)&&x.pinnedSeeds.includes(k)));archive=Array.isArray(x.archive)?x.archive.slice(0,10):[];checkpoints=Array.isArray(x.checkpoints)?x.checkpoints:[];branches=Array.isArray(x.branches)?x.branches:[];workspaceTabs=Array.isArray(x.tabs)?x.tabs.filter(t=>t.id&&t.state?.config&&t.state?.stages?.length):[];migrateCheckpointOwners(x.activeTab);return x.activeTab}catch{return null}}
-function persistSaves(){try{if(workspaceReady)syncActiveTab();localStorage.setItem(CP_STORAGE,JSON.stringify({archive,workspaceKey,seedOrder,seedFocus,pinnedSeeds:[...pinnedSeeds],checkpoints,branches,tabs:workspaceTabs,activeTab:branchID}));$('#cpNotice').textContent='Tabs are saved here. Checkpoints expire when Forge restarts.'}catch(e){$('#cpNotice').textContent='Local storage unavailable or full. Saves are available until you close this page.'}}
+function loadSaves(x){
+ workspaceKey=x.workspaceKey||workspaceKey
+ for(const id of x.pendingAcks||[])if(typeof id==='string'){pendingAcks.add(id);seenMany.add(id)}
+ seedOrder=Array.isArray(x.seedOrder)?x.seedOrder.map(seedKey).filter(k=>k!==null):[]
+ seedFocus=x.seedFocus||{}
+ pinnedSeeds=new Set(seedOrder.filter(k=>Array.isArray(x.pinnedSeeds)&&x.pinnedSeeds.includes(k)))
+ archive=x.archive||[];checkpoints=x.checkpoints||[];branches=x.branches||[]
+ workspaceTabs=x.tabs||[]
+ if(workspaceTabs.some(t=>!t?.id||!t.state?.config||!t.state?.stages?.length))
+  throw Error('Invalid saved tab. Original data retained.')
+ migrateCheckpointOwners(x.activeTab)
+ return x.activeTab
+}
+function persistSaves(){
+ if(!workspaceReady||workspaceLoading||detachedReplay)return
+ clearTimeout(saveTimer);saveTimer=null
+ clearTimeout(saveRetry);saveRetry=null
+ const sequence=++saveSequence
+ const notice=$('#cpNotice')
+ notice.textContent='Saving to PC…'
+ try{
+  syncActiveTab()
+  const saves={pendingAcks:[...pendingAcks],archive,workspaceKey,seedOrder,seedFocus,pinnedSeeds:[...pinnedSeeds],checkpoints,branches,tabs:workspaceTabs,activeTab:branchID}
+  const text=JSON.stringify({schema:1,gallery,saves})
+  const cleanup=retentionDue
+  const protect=cleanup||saves.pendingAcks.length?protectedRecords():null
+  const saved=workspaceStorage.save(text)
+  saved.then(()=>{
+   if(sequence!==saveSequence)return
+   notice.textContent='Saved on PC. Exact resume requires the active Forge session.'
+   workspaceError=false
+   if(cleanup||saves.pendingAcks.length)finishSavedRuns(sequence,protect,saves.pendingAcks)
+  }).catch(failed)
+ }catch(error){failed(error)}
+ function failed(error){
+  if(sequence!==saveSequence)return
+  notice.textContent=error.conflict||error.tooLarge?error.message:'PC save failed. Keep this page open. Retrying…'
+  if(!workspaceError||error.conflict||error.tooLarge)failLive(Error(notice.textContent))
+  workspaceError=true
+  if(!error.conflict&&!error.tooLarge)saveRetry=setTimeout(persistSaves,5000)
+ }
+}
 function cursorAnchor(e){return e?{type:e.type,stage:e.stage,local:e.local,key:previewEventKey(e)}:null}
 function restoreCursor(snap){
  const a=snap.cursorAnchor
@@ -339,9 +389,9 @@ function saveCheckpoint(name,nodeId=null){
  galleryFromCheckpoint(cp,{select:true});persistSaves();renderSaves();renderGallery();return cp
 }
 function syncActiveTab(){if(!workspaceReady||!config||!stages?.length)return;const key=seedKey(config.seed);if(key!==null&&seedOrder.includes(key))seedFocus[key]=branchID;let at=workspaceTabs.findIndex(t=>t.id===branchID);let item={id:branchID,name:branchName,state:takeSnapshot(),checkpointId:workspaceTabs[at]?.checkpointId||null};if(at<0)workspaceTabs.push(item);else workspaceTabs[at]=item}
-function scheduleWorkspaceSave(){if(!workspaceReady)return;if(saveTimer!==null)return;saveTimer=setTimeout(()=>{saveTimer=null;persistSaves()},750)}
-function freezeCurrent(){pauseRequested=false;if(running){clearInterval(timer);running=false;paused=cursor<plan.length;if(paused)ensureCurrentPreview()}syncActiveTab()}
-function loadTabState(tab,{skipPause=false}={}){if(liveLock)return;clearInterval(timer);pauseRequested=false;let next=copyState(tab.state);({config,stages,packages,raw,imported,cursor,activeStep,activeStage,overrides,liveCfg,latentKey,lastNoiseSeed}=next);previewSpec=next.previewSpec||null;doneEvents=new Set(next.doneEvents||[]);branchID=tab.id;branchName=tab.name;running=false;paused=!!next.paused;ensureMasters();if(!activeStep&&!cursor&&!config._live&&!config._pending){
+function scheduleWorkspaceSave(){if(!workspaceReady||workspaceLoading)return;if(saveTimer!==null)return;saveTimer=setTimeout(()=>{saveTimer=null;persistSaves()},750)}
+function freezeCurrent(){pauseRequested=false;if(running){running=false;paused=cursor<plan.length;if(paused)ensureCurrentPreview()}syncActiveTab()}
+function loadTabState(tab,{skipPause=false}={}){if(liveLock)return;pauseRequested=false;let next=copyState(tab.state);({config,stages,packages,raw,imported,cursor,activeStep,activeStage,overrides,liveCfg,latentKey,lastNoiseSeed}=next);previewSpec=next.previewSpec||null;doneEvents=new Set(next.doneEvents||[]);branchID=tab.id;branchName=tab.name;running=false;paused=!!next.paused;ensureMasters();if(!activeStep&&!cursor&&!config._live&&!config._pending){
  if(config.img2imgImage?.example)config.img2imgImage=null;
  const n=stages[0].steps,at=Math.max(1,Math.round(n*.35)),nodes=stages[0].nodes;
  const preview=nodes.find(x=>x.type==='preview'&&x.clock==='scheduler'&&x.at===Math.round(n*.18)&&Object.keys(x).length===4);
@@ -358,15 +408,20 @@ function duplicateTabById(sourceId){const job=runForBranch(sourceId);if(job){if(
  state.branchID=id;state.branchName=name;state.paused=!!state.paused||(state.activeStep>0&&state.activeStep<state.total);
  let checkpointId=copyTabCheckpoints(source.id,id,name,source.checkpointId);let tab={id,name,state,checkpointId};state.config.parallelGallery=true;workspaceTabs.splice(idx+1,0,tab);loadTabState(tab);scheduleRemotePoll()
 }
-function closeWorkspaceTab(id){if(liveLock||runForBranch(id))return failLive(Error('Pause or cancel that generation before closing its tab.'));if(workspaceTabs.length<=1)return;freezeCurrent();let idx=workspaceTabs.findIndex(t=>t.id===id);if(idx<0)return;let tab=workspaceTabs[idx];branches.unshift({id:uid(),name:tab.name+' · step '+tab.state.activeStep,created:Date.now(),state:copyState(tab.state),checkpointId:tab.checkpointId||null});workspaceTabs.splice(idx,1);if(id===branchID){loadTabState(workspaceTabs[Math.min(idx,workspaceTabs.length-1)])}else{persistSaves();renderWorkspaceTabs();renderSaves();uiState()}}
-function requestTabClosure(id){
- let t=workspaceTabs.find(x=>x.id===id);if(!t||workspaceTabs.length<=1)return;
- if(!uiSettings.confirmTab){closeWorkspaceTab(id);return}
- dialog('<div class="sectionhead"><h2>Close tab?</h2><button id="cancel" class="ghost">Cancel</button></div><p>'+esc(t.name)+'</p><p class="muted">The generation state will be archived and can be restored later.</p><div class="actions"><button id="confirmTabClose" type="button" class="danger">Close tab</button></div>',{confirmation:true});
- $('#confirmTabClose').onclick=()=>{$('#dialog').close();closeWorkspaceTab(id)};
-}
 // The five visible collections group independent editor branches by their base
 // seed. Scheduled reseeds and per-pass noise never affect this key.
+function validSeedOption(value){return value==='-1'||seedKey(value)!==null}
+function rollButton(id,disabled=false){
+ return '<button type="button" class="roll-seed" id="'+id+'" title="Random seed at start" aria-label="Set seed to minus one for a random seed at start" '+(disabled?'disabled':'')+'>−1</button>'
+}
+function bindRoll(id,field,commit){
+ $('#'+id).onclick=()=>{
+  const input=$('#'+field)
+  if(input.disabled)return
+  input.value='-1'
+  commit?.()
+ }
+}
 function seedKey(value){
  const raw=String(value??'').trim()
  return /^\d+$/.test(raw)&&Number(raw)<2**32?String(Number(raw)):null
@@ -374,7 +429,7 @@ function seedKey(value){
 function itemSeed(g){return seedKey(g.state?.config?.seed??g.spec?.seed)}
 function tabSeed(t){return seedKey(t.state?.config?.seed)}
 function seedGallery(seed=seedKey(config.seed)){
- return gallery.filter(g=>itemSeed(g)===seed||itemSeed(g)===null&&!g.state)
+ return galleryHistoryEntries(gallery.filter(g=>itemSeed(g)===seed||itemSeed(g)===null&&!g.state))
 }
 function seedJobs(seed){
  return workspaceTabs.filter(t=>tabSeed(t)===seed).map(t=>runForBranch(t.id)).filter(Boolean)
@@ -420,7 +475,7 @@ function deleteSeed(seed){
    if(next)chooseSeed(next)
   }
  }
- persistSaves();renderGallery();renderSaves();reconcileGalleryRetention()
+ retentionDue=true;persistSaves();renderGallery();renderSaves()
 }
 function confirmSeedDelete(seed){
  dialog('<div class="sectionhead"><h2>Delete seed '+esc(seed)+'?</h2><button id="cancel" class="ghost">Cancel</button></div><p>This removes the tab, its timelines and all its checkpoints. Saved files are unaffected.</p><div class="actions"><button type="button" class="danger" id="deleteSeed">Delete tab</button></div>',{confirmation:true})
@@ -461,13 +516,10 @@ function registerSeed(seed){
  seedOrder.push(seed)
 }
 function migrateSeedTabs(){
- const seeds=[...seedOrder,...gallery.slice().reverse().map(itemSeed),...workspaceTabs.filter(t=>t.state.config._live).map(tabSeed)]
+ const seeds=[...seedOrder,...galleryHistoryEntries(gallery).reverse().map(itemSeed),...workspaceTabs.filter(t=>t.state.config._live).map(tabSeed)]
  seedOrder=[...new Set(seeds.filter(k=>k!==null))]
- while(seedOrder.length>5){
-  const old=seedOrder.find(k=>k!==seedKey(config.seed)&&canEvictSeed(k))
-  if(old===undefined)break
-  dropSeed(old)
- }
+ // Older gallery and tab saves can be out of sync after a quota error.
+ // Keep recovered seeds during startup. Normal eviction resumes on New.
 }
 function chooseSeed(seed){
  const items=seedGallery(seed)
@@ -499,7 +551,7 @@ function seedTabMarkup(seed){
  const unread=items.some(g=>g.unread)
  // Manual copies of older checkpoints must never change the cover image.
  const last=workspaceTabs.filter(t=>tabSeed(t)===seed).map(t=>t.state.previewSpec).filter(p=>p?.record).at(-1)
- const cover=items.find(g=>g.spec.render&&!g.checkpointId)||items.find(g=>g.src)||(last?{src:imagePath(last.record,!!last.decoded,last.format)}:null)
+ const cover=items.find(g=>!g.imageMissing&&g.spec.render&&!g.checkpointId)||items.find(g=>!g.imageMissing&&g.src)||(last&&!items.some(g=>g.imageMissing&&g.spec.record===last.record)?{src:imagePath(last.record,!!last.decoded,last.format)}:null)
  const pinned=pinnedSeeds.has(seed)
  const title='Seed '+seed+(pinned?' · Pinned':'')+' · '+items.length+' images'+(generating?' · Generating':'')+(queued?' · Queued':'')+(unread?' · Unread':'')
  return '<div class="workspace-tab seed-tab'+(selected?' active':'')+(unread?' unread':'')+'"><button type="button" class="tab-select" role="tab" aria-haspopup="menu" aria-expanded="false" aria-selected="'+selected+'" data-seed-tab="'+seed+'" title="'+esc(title)+'" aria-label="'+esc(title)+'">'+
@@ -537,7 +589,7 @@ function removeCheckpoint(id){
  if(running||!tabCheckpoints().some(x=>x.id===id))return;
  checkpoints=checkpoints.filter(x=>x.id!==id);
  for(let t of workspaceTabs)if(t.checkpointId===id)t.checkpointId=null;
- persistSaves();renderSaves();uiState();reconcileGalleryRetention()
+ retentionDue=true;persistSaves();renderSaves();uiState({save:false})
 }
 function deleteCheckpointDialog(id){
  let cp=tabCheckpoints().find(x=>x.id===id);if(!cp||running)return;
@@ -667,13 +719,18 @@ function assignPromptColors(next,old){
  }
 }
 function rebuildPackages(){
+ // Use the same inheritance marker for typing, imports and saved drafts.
+ // Only explicit overrides are persisted in the Hires metadata.
+ for(const key of ['hrpositive','hrnegative']){
+  if(!config.master[key]?.trim())config.master[key]=null
+ }
  let old=packages||[],used=new Set(),next=[];
  for(let key of masterKeys){
   let parts=sourceParts(masterText(key),isNegativeKey(key));
   let matches=new Map();
   let available=p=>(p.key||(p.negative?'negative':'positive'))===key&&!used.has(p.id)&&p.mode!=='static';
   // Exact text gets first claim on its prior identity, even after insertions/reordering.
-  for(let item of parts){let found=old.find(p=>available(p)&&p.text===item.text);if(found){matches.set(item.id,found);used.add(found.id)}}
+  for(let item of parts){let found=old.find(p=>available(p)&&p.text===item.text&&p.start===item.start)||old.find(p=>available(p)&&p.text===item.text);if(found){matches.set(item.id,found);used.add(found.id)}}
   for(let item of parts){if(matches.has(item.id))continue;let found=old.find(p=>available(p)&&p.start===item.start);if(found){matches.set(item.id,found);used.add(found.id)}}
   for(let item of parts){item.key=key;let found=matches.get(item.id);
    if(found){let oldId=item.id;item.id=found.id;if(found.customName){item.name=found.name;item.customName=true}for(let child of parts)if(child.parent===oldId)child.parent=item.id;}
@@ -691,11 +748,18 @@ function importMasters(m){
  config.promptView='positive';
 }
 function ensureMasters(){if(!config.master)importMasters(metadata(raw));if(!('hrpositive' in config.master)){let m=metadata(raw);config.master.hrpositive=m.fields['Hires prompt']||null;config.master.hrnegative=m.fields['Hires negative prompt']||null;}rebuildPackages();syncTagNodes();}
+function directSigma(target){return /^sigma=/i.test(target||'')}
+function validSigma(value){
+ return /^(?:\d+\.?\d*|\.\d+)$/.test(value)&&Number.isFinite(Math.fround(Number(value)))&&Math.fround(Number(value))>0
+}
 function resetSource(text){
  return [...maskPromptComments(text).matchAll(/<((?:hr\d*)?(?:reset|rewind))\s*:\s*([^:>]+):([^:>]+)(?::([^>]*))?>/gi)].map(m=>{
   const options=(m[4]||'').split(':').filter(Boolean),mode=['matched','exact','shared'].includes(options[0])?options.shift():(/^abs/i.test(m[3].trim())?'exact':'matched')
   const t={kind:m[1].toLowerCase(),pass:tagPass(m[1]),trigger:m[2].trim(),target:m[3].trim(),mode,text:m[0],start:m.index,end:m.index+m[0].length}
-  for(const option of options){let [k,v]=option.split('=');if(k==='steps'&&/^\d+$/.test(v)&&Number(v)<=300){t.recovery='custom';t.added=Number(v)}else if(k==='seed'&&/^\d+$/.test(v)&&Number(v)<=4294967295)t.noiseSeed=v}
+  for(const option of options){let [k,v]=option.split('=');if(k==='steps'&&/^\d+$/.test(v)&&Number(v)<=300){t.recovery='custom';t.added=Number(v)}else if(k==='seed'&&validSeedOption(v))t.noiseSeed=v}
+  if(directSigma(t.target)){
+   t.mode='exact'
+  }
   return t
  })
 }
@@ -717,9 +781,19 @@ function syncTagNodes(){
  for(let [si,st] of stages.entries()){
   let old=st.nodes.filter(n=>n.tag),used=new Set();let tags=passResetTags(si);
   let nodes=tags.map(t=>{let found=old.find(n=>!used.has(n.id)&&n.tag===t.text&&(!n.tagKey||n.tagKey===t.key))||old.find(n=>!used.has(n.id)&&n.at===posOf(t.trigger,st.steps)&&n.target===t.target);
-    if(found)used.add(found.id);return {...found,id:found?.id||uid(),type:'noise',clock:'scheduler',at:posOf(t.trigger,st.steps),target:t.target,mode:t.mode,recovery:t.recovery||found?.recovery||'auto',added:t.added??found?.added??0,noiseSeed:t.noiseSeed??found?.noiseSeed,tag:t.text,tagKey:t.key};});
+    if(found)used.add(found.id);return {...found,id:found?.id||uid(),type:'noise',clock:'scheduler',at:posOf(t.trigger,st.steps),target:t.target,mode:t.mode,recovery:t.recovery||'auto',added:t.added??0,noiseSeed:t.noiseSeed,tag:t.text,tagKey:t.key};});
   st.nodes=[...st.nodes.filter(n=>!n.tag),...nodes,...extensionNodes(si,st,old,used),...luminanceNodes(si,old,used)];
  }
+}
+// The textarea can contain a newer value than the saved recipe (e.g. a
+// mobile keyboard commits text while the user presses a dock button).
+function commitPromptField(){
+ if(running||liveLock||!config.master)return false
+ const key=currentMasterKey(),field=$('#masterPrompt')
+ if(promptDisplayedBranch!==branchID||promptDisplayedKey!==key||field.value===masterText(key)||field.value===promptDisplayedValue)return false
+ config.master[key]=isHiresKey(key)&&!field.value.trim()?null:field.value
+ rebuildPackages();syncTagNodes();recompileFuture(null,false);scheduleWorkspaceSave()
+ return true
 }
 function setMaster(key,value){config.master[key]=isHiresKey(key)&&!value.trim()?null:value;rebuildPackages();syncTagNodes();recompileFuture()}
 function replaceSource(key,start,end,text){if(typeof key==='boolean')key=key?'negative':'positive';let old=masterText(key);setMaster(key,old.slice(0,start)+text+old.slice(end))}
@@ -749,6 +823,12 @@ function importMeta(s,source=null,{newWorkspace=false,name='Imported'}={}){
  }else if(workspaceReady){
   if(config._live||config._baseImage){syncActiveTab();branchID=uid();branchName='Original';gallerySelected=null}else archiveCurrent()
  }
+ // Older Forge metadata may combine the sampler and scheduler in one field.
+ const legacyDpm=/^DPM\+\+ 2M (Karras|Exponential|Normal|Simple|SGM Uniform)$/i.exec(f.Sampler||'')
+ if(legacyDpm){
+  f.Sampler='DPM++ 2M'
+  f['Schedule type']||=samplingChoices.scheduler.find(v=>v.toLowerCase()===legacyDpm[1].toLowerCase())
+ }
  raw=s;imported=f;packages=[];let sz=(f.Size||'864x488').split('x').map(Number)
  config={generationId:uid()+uid(),steps:number(f.Steps,30),sampler:f.Sampler||'Euler a',scheduler:f['Schedule type']||'Automatic',cfg:number(f['CFG scale'],6),seed,width:sz[0]||864,height:sz[1]||488,model:f.Model||'',rng:f.RNG||'CPU'};
 let hasHires=!!(f['Hires upscale']||f['Hires steps']),imgStrength=imageTag?.strength??f['Img2img denoising strength']??(!hasHires?f['Denoising strength']:null);
@@ -771,13 +851,23 @@ function importReplayDraft(text,source=null,name='Imported'){
  if(running||liveLock||decodingNow||remoteSubmitting)throw Error('Pause generation before importing metadata.')
  return importMeta(text,source,{newWorkspace:true,name})
 }
+function hasSigmaGrid(st){return st.grid?.length===st.steps+1&&st.gridKey===gridKey(st)}
+function nearestSigmaStep(st,value){
+ let best=0,distance=Infinity
+ for(let step=0;step<=st.steps;step++){
+  const delta=Math.abs(sigma(st,step)-value)
+  if(delta<distance){best=step;distance=delta}
+ }
+ return best
+}
 function sigma(st,p){
- if(st.grid?.length===st.steps+1&&st.gridKey===gridKey(st)){
+ if(p>=st.steps)return 0
+ if(hasSigmaGrid(st)){
   let u=clamp((1-st.strength)*st.steps+st.strength*p,0,st.steps),i=Math.floor(u)
   return st.grid[i]+((st.grid[i+1]??0)-st.grid[i])*(u-i)
  }
- if(p>=st.steps)return 0;let frac=1-st.strength+st.strength*p/st.steps;let max=14.614,min=.0292,rho=7;if(config.scheduler.toLowerCase().includes('karras'))return Math.pow(Math.pow(max,1/rho)+frac*(Math.pow(min,1/rho)-Math.pow(max,1/rho)),rho);if(config.scheduler.toLowerCase().includes('exponential'))return max*Math.pow(min/max,frac);return max*Math.pow(min/max,Math.pow(frac,1.4))}
-function ancestral(a,b){if(!/ancestral|euler a|dpm2 a|sde/i.test(config.sampler)||a<=0||b<=0)return 0;return Math.min(b,Math.sqrt(Math.max(0,b*b*(a*a-b*b)/(a*a))))}
+ let frac=1-st.strength+st.strength*p/st.steps;let max=14.614,min=.0292,rho=7;if(estimatedScheduler(st).toLowerCase().includes('karras'))return Math.pow(Math.pow(max,1/rho)+frac*(Math.pow(min,1/rho)-Math.pow(max,1/rho)),rho);if(estimatedScheduler(st).toLowerCase().includes('exponential'))return max*Math.pow(min/max,frac);return max*Math.pow(min/max,Math.pow(frac,1.4))}
+function ancestral(a,b,st){if(!/ancestral|euler a|dpm2 a|sde/i.test(passSampler(st))||a<=0||b<=0)return 0;return Math.min(b,Math.sqrt(Math.max(0,b*b*(a*a-b*b)/(a*a))))}
 function targetPos(st,n){let t=String(n.target??'0.2');if(/^abs/i.test(t)){let q=t.slice(3),f=Number(q.replace('%',''))/(q.includes('%')?100:1);return Math.round(st.steps*(1-f/Math.max(.001,st.strength)))}if(t.endsWith('%')){let q=clamp(Number(t.slice(0,-1))/100,0,1),goal=sigma(st,n.at)+q*(sigma(st,0)-sigma(st,n.at)),best=0;for(let i=0;i<=st.steps;i++)if(Math.abs(sigma(st,i)-goal)<Math.abs(sigma(st,best)-goal))best=i;return best}return posOf(t,st.steps)}
 // Forge Neo uses one scheduling domain: 0–1 for base, 1–2 for hires.
 function promptEvalMultiplier(){return /^(Heun|DPM2|DPM\+\+ SDE|Restart)$/i.test(config.sampler)?2:1}
@@ -876,17 +966,86 @@ function cfgEvents(st,n){
  if(!resolveCfg(tag,st.steps))return [];
  return (resolveCfg(tag,n)||[]).map((p,i)=>({id:st.id+'-cfg-'+i,type:'change',setting:'cfg',clock:'executed',at:p.at,value:p.value,cfgTag:tag,cfgPart:i,imported:true}));
 }
-function compile(){
- normalizeImg2img();compilePasses();let counts=stages.map((_,i)=>plan.filter(e=>e.stage===i&&e.type==='step').length);compilePasses(counts);applyEventOrder();
+function hiresPixels(size,scale){return Math.round(size*scale/8)*8}
+const MAX_PASS_STEPS=2500
+function executedCounts(){
+ const counts=stages.map(()=>0)
+ for(const e of plan)if(e.type==='step')counts[e.stage]++
+ return counts
 }
-function compilePasses(counts=null){let out=[],r=[],g=0;let W=config.width,H=config.height;for(let si=0;si<stages.length;si++){let st=stages[si],local=0,p=0,fired=new Set(),events=[...st.nodes.filter(n=>!(n.type==='change'&&n.setting==='package'&&packages.find(p=>p.id===n.package)?.enabled===false)),...promptEvents(st),...controlEvents(st),...(counts?cfgEvents(st,counts[si]):[])],recoveryUntil=0,currentSigma=sigma(st,0);if(si){W=Math.round(W*st.scale/8)*8;H=Math.round(H*st.scale/8)*8;let ev={id:'hires-'+st.id,type:'hires',stage:si,global:g,local,p,from:0,to:currentSigma,noise:currentSigma,width:W,height:H};out.push(ev);r.push({kind:'event',...ev})}r.push({kind:'pass',stage:si,global:g,width:W,height:H});
+function compile(){
+ // The master prompt is the source of truth. Reconcile derived schedules
+ // and tags even when compiling a restored snapshot or a new generation.
+ rebuildPackages();syncTagNodes()
+ const ids=new Set(packages.map(p=>p.id))
+ for(const st of stages)st.nodes=st.nodes.filter(n=>n.type!=='change'||n.setting!=='package'||ids.has(n.package))
+ for(const id of Object.keys(overrides||{}))if(!ids.has(id))delete overrides[id]
+ normalizeImg2img()
+ compilePasses()
+ // Only scheduled CFG needs a second pass against the expanded step counts.
+ if(stages.some((_,i)=>activeCfgTag(i)))compilePasses(executedCounts())
+ applyEventOrder()
+}
+function compilePasses(counts=null){let out=[],r=[],g=0;let W=config.width,H=config.height;for(let si=0;si<stages.length;si++){let st=stages[si],local=0,p=0,fired=new Set(),events=[...st.nodes.filter(n=>!(n.type==='change'&&n.setting==='package'&&packages.find(p=>p.id===n.package)?.enabled===false)),...promptEvents(st),...controlEvents(st),...(counts?cfgEvents(st,counts[si]):[])],recoveryUntil=0,currentSigma=sigma(st,0);if(si){W=hiresPixels(W,st.scale);H=hiresPixels(H,st.scale);let ev={id:'hires-'+st.id,type:'hires',stage:si,global:g,local,p,from:0,to:currentSigma,noise:currentSigma,width:W,height:H};out.push(ev);r.push({kind:'event',...ev})}r.push({kind:'pass',stage:si,global:g,width:W,height:H});
 if(!si&&st.img2img){let ev={id:'img2img-'+st.id,type:'img2img',stage:si,global:g,local,p,from:0,to:currentSigma,noise:currentSigma,width:W,height:H};out.push(ev);r.push({kind:'event',...ev})}
-let range=null;const flush=()=>{if(range){r.push(range);range=null}};
+let sigmaAnchor=null
+function scaledSigma(position){
+ if(!sigmaAnchor)return sigma(st,position)
+ const {at,value}=sigmaAnchor
+ return position===at?value:value*(sigma(st,position)/sigma(st,at))
+}
+let lastNoise=0,range=null;const flush=()=>{if(range){r.push(range);range=null}};
 function emit(e){flush();out.push(e);r.push({kind:'event',...e})}
-function step(from,to,p0,p1,recovery=false){let fr=ancestral(from,to),ev={type:'step',stage:si,global:g+1,local:local+1,p:p1,from,to,noise:fr,width:W,height:H,recovery};out.push(ev);if(!range||range.recovery!==recovery){flush();range={kind:'range',stage:si,global:g,local,p:p0,from,to,noise:fr,end:g+1,endLocal:local+1,endP:p1,recovery,series:[{sigma:from,noise:0},{sigma:to,noise:fr}]}}else{range.to=to;range.end=g+1;range.endLocal=local+1;range.endP=p1;range.series.push({sigma:to,noise:fr})}g++;local++;currentSigma=to}
-function checkExec(){for(let n of events)if(n.clock==='executed'&&n.at===local&&!fired.has(n.id)){fired.add(n.id);emit({type:n.type,node:n,stage:si,global:g,local,p,from:currentSigma,to:currentSigma,noise:0,width:W,height:H})}}
-let safety=0;while(p<=st.steps&&safety++<2500){checkExec();let rewind=false;let here=events.filter(n=>n.clock!=='executed'&&n.at===p&&!fired.has(n.id));here.sort((a,b)=>({preview:0,checkpoint:1,pause:2,change:3,control:3,...Object.fromEntries([...plugins.keys()].map(k=>[k,3])),noise:4,render:5}[a.type]??9)-({preview:0,checkpoint:1,pause:2,change:3,control:3,...Object.fromEntries([...plugins.keys()].map(k=>[k,3])),noise:4,render:5}[b.type]??9));for(let n of here){fired.add(n.id);if(n.type==='noise'){let target=targetPos(st,n),a=currentSigma,b=sigma(st,target),delta=p-target,steps=n.recovery==='custom'?clamp(Math.round(n.added),0,300):Math.max(0,delta),budget=Math.sqrt(Math.max(0,b*b-a*a));if(n.mode==='matched'&&ancestral(sigma(st,Math.max(0,target-1)),b)>0){let targetNoise=ancestral(sigma(st,Math.max(0,target-1)),b),credit=out.slice().reverse().find(e=>e.type==='step'&&e.stage===si)?.noise||0;budget=Math.sqrt(Math.max(0,targetNoise*targetNoise-credit*credit));}emit({type:n.type,node:n,stage:si,global:g,local,p,from:a,to:b,noise:budget,target,added:steps,width:W,height:H});currentSigma=b;if(delta>0&&n.recovery==='custom'){for(let k=0;k<steps;k++){let q=target+(p-target)*k/steps,qq=target+(p-target)*(k+1)/steps;step(sigma(st,q),sigma(st,qq),q,qq,true);checkExec()}currentSigma=sigma(st,p)}else if(delta!==0){if(delta<0){step(a,b,p,target);p=target}else{recoveryUntil=Math.max(recoveryUntil,p);p=target}rewind=true;break}}else emit({type:n.type,node:n,stage:si,global:g,local,p,from:currentSigma,to:currentSigma,noise:0,width:W,height:H})}
-if(rewind)continue;if(p>=st.steps)break;step(currentSigma,sigma(st,p+1),p,p+1,p<recoveryUntil);p++}flush()}
+function step(from,to,p0,p1,recovery=false){let fr=ancestral(from,to,st),ev={type:'step',stage:si,global:g+1,local:local+1,p:p1,from,to,noise:fr,width:W,height:H,recovery};if(sigmaAnchor)ev.sigmaAnchor=sigmaAnchor;out.push(ev);if(!range||range.recovery!==recovery){flush();range={kind:'range',stage:si,global:g,local,p:p0,from,to,noise:fr,end:g+1,endLocal:local+1,endP:p1,recovery,series:[{sigma:from,noise:0},{sigma:to,noise:fr}]}}else{range.to=to;range.end=g+1;range.endLocal=local+1;range.endP=p1;range.series.push({sigma:to,noise:fr})}g++;local++;lastNoise=fr;currentSigma=to}
+// Index once. A rewind can revisit a position but must never fire a node twice.
+const scheduled=new Map(),executed=new Map()
+const priority={preview:0,checkpoint:1,pause:2,change:3,control:3,noise:4,render:5}
+for(const type of plugins.keys())priority[type]=3
+for(const node of events){
+ const index=node.clock==='executed'?executed:scheduled
+ if(!index.has(node.at))index.set(node.at,[])
+ index.get(node.at).push(node)
+}
+for(const bucket of scheduled.values())if(bucket.length>1)bucket.sort((a,b)=>(priority[a.type]??9)-(priority[b.type]??9))
+function checkExec(){
+ for(const n of executed.get(local)||[])if(!fired.has(n.id)){
+  fired.add(n.id)
+  emit({type:n.type,node:n,stage:si,global:g,local,p,from:currentSigma,to:currentSigma,noise:0,width:W,height:H})
+ }
+}
+// Each iteration advances a sample or consumes a previously unfired reset.
+// Keep one overflow step so the editor remains usable but submission fails.
+while(p<=st.steps&&local<=MAX_PASS_STEPS){
+ checkExec()
+ let rewind=false
+ for(const n of scheduled.get(p)||[]){
+  if(fired.has(n.id))continue
+  fired.add(n.id)
+  if(n.type==='noise'&&directSigma(n.target)){
+   const raw=n.target.slice(6),terminal=p===st.steps
+   const count=terminal?(n.added||6):0
+   const valid=validSigma(raw)&&Number.isInteger(count)&&count>=0&&count<=300
+   const value=valid?Number(raw):currentSigma,at=terminal?0:p
+   emit({type:'noise',node:n,stage:si,global:g,local,p,from:currentSigma,to:value,
+    noise:Math.sqrt(Math.max(0,value**2-currentSigma**2)),target:at,added:count,
+    width:W,height:H,direct:true,invalidSigma:!valid})
+   sigmaAnchor={at,value}
+   currentSigma=value
+   // A completed latent has no remaining steps. Use a separate recovery tail.
+   for(let k=0;k<count&&local<=MAX_PASS_STEPS;k++){
+    const a=p*k/count,b=p*(k+1)/count
+    step(scaledSigma(a),scaledSigma(b),a,b,true);checkExec()
+   }
+   continue
+  }
+  if(n.type==='noise'){sigmaAnchor=null;let target=targetPos(st,n),a=currentSigma,b=sigma(st,target),delta=p-target,steps=n.recovery==='custom'?clamp(Math.round(n.added),0,300):Math.max(0,delta),budget=Math.sqrt(Math.max(0,b*b-a*a));if(n.mode==='matched'&&ancestral(sigma(st,Math.max(0,target-1)),b,st)>0){let targetNoise=ancestral(sigma(st,Math.max(0,target-1)),b,st),credit=lastNoise;budget=Math.sqrt(Math.max(0,targetNoise*targetNoise-credit*credit));}emit({type:n.type,node:n,stage:si,global:g,local,p,from:a,to:b,noise:budget,target,added:steps,width:W,height:H});currentSigma=b;if(delta>0&&n.recovery==='custom'){for(let k=0;k<steps&&local<=MAX_PASS_STEPS;k++){let q=target+(p-target)*k/steps,qq=target+(p-target)*(k+1)/steps;step(sigma(st,q),sigma(st,qq),q,qq,true);checkExec()}currentSigma=sigma(st,p)}else if(delta!==0){if(delta<0){step(a,b,p,target);p=target}else{recoveryUntil=Math.max(recoveryUntil,p);p=target}rewind=true;break}}else emit({type:n.type,node:n,stage:si,global:g,local,p,from:currentSigma,to:currentSigma,noise:0,width:W,height:H})}
+ if(rewind)continue
+ if(p>=st.steps||local>MAX_PASS_STEPS)break
+ step(currentSigma,scaledSigma(p+1),p,p+1,p<recoveryUntil)
+ p++
+}
+flush()
+}
 plan=out;rows=r;total=g;
 }
 function orderKey(e){return stages[e.stage].id+':'+e.local}
@@ -957,7 +1116,7 @@ function restoreTimelineCheckpoint(e){
  restoreSnapshot(cp,false,true);return true
 }
 function editAllowed(e){return !running&&(!activeStep&&!paused||e.global>=activeStep&&!doneEvents.has(e.node?.id)&&(e.type!=='hires'||activeStage<e.stage))}
-function describe(e){let n=e.node||{},p=packages.find(x=>x.id===n.pkg);switch(e.type){case'luminance':return ['Luminance',n.range?'Executed steps '+n.at+'–'+n.end:'Initial noise'];case'control':return [n.action==='on'?'Add ControlNet':'Remove ControlNet','ControlNet'];case'preview':return ['Preview','Update image preview'];case'checkpoint':return ['Checkpoint',n.name||'Save latent state'];case'pause':return ['Pause','Inspect and edit future nodes'];case'change':return ['Change settings',n.setting==='cfg'?'CFG → '+n.value:(packages.find(p=>p.id===n.package)?.name||'Package')+' → '+(n.value==='on'?'on':'off')];case'prompt':return ['Prompt '+(n.action==='off'?'off':n.action==='on'?'on':'switch'),(p?.name||'')+(p?.negative?' (negative)':'')];case'noise':return [e.target>e.p?'Noise skip':'Noise injection','σ '+e.from.toFixed(2)+' → '+e.to.toFixed(2)+' · '+(e.target>e.p?'skip '+(e.target-e.p):'+'+e.added+' steps')+' · '+n.mode+' · seed '+(n.noiseSeed==null||n.noiseSeed===''?'auto':n.noiseSeed)];case'render':return ['Render','Decode current latent'];case'img2img':return ['Img2img',Math.round(stages[e.stage].strength*100)+'% denoise · σ 0 → '+e.to.toFixed(2)];case'hires':return ['Hiresfix',e.width+' × '+e.height+' · '+Math.round(stages[e.stage].strength*100)+'% denoise'];default:return[e.type,'']}}
+function describe(e){let n=e.node||{},p=packages.find(x=>x.id===n.pkg);switch(e.type){case'luminance':return ['Luminance',n.range?'Executed steps '+n.at+'–'+n.end:'Initial noise'];case'control':return [n.action==='on'?'Add ControlNet':'Remove ControlNet','ControlNet'];case'preview':return ['Preview','Update image preview'];case'checkpoint':return ['Checkpoint',n.name||'Save latent state'];case'pause':return ['Pause','Inspect and edit future nodes'];case'change':return ['Change settings',n.setting==='cfg'?'CFG → '+n.value:(packages.find(p=>p.id===n.package)?.name||'Package')+' → '+(n.value==='on'?'on':'off')];case'prompt':return ['Prompt '+(n.action==='off'?'off':n.action==='on'?'on':'switch'),(p?.customName?p.name+' · ':'')+(p?.text||'')+(p?.negative?' (negative)':'')];case'noise':return [e.direct?'Set sigma':e.target>e.p?'Noise skip':'Noise injection','σ '+e.from.toFixed(2)+' → '+e.to.toFixed(2)+' · '+(e.target>e.p?'skip '+(e.target-e.p):'+'+e.added+' steps')+' · '+n.mode+' · seed '+(n.noiseSeed==null||n.noiseSeed===''?'auto':n.noiseSeed)];case'render':return ['Render','Decode current latent'];case'img2img':return ['Img2img',Math.round(stages[e.stage].strength*100)+'% denoise · σ 0 → '+e.to.toFixed(2)];case'hires':return ['Hiresfix',e.width+' × '+e.height+' · '+Math.round(stages[e.stage].strength*100)+'% denoise'];default:return[e.type,'']}}
 // Compress the denoise transitions into the adjacent event plot, not a separate row.
 function graph(e,leading=[]){
  let max=14.614,x=v=>4+90*Math.log1p(Math.max(0,v)*8)/Math.log1p(max*8);
@@ -988,13 +1147,13 @@ function compactNode(e,previousCfg){
  let [title,detail]=describe(e),n=e.node||{},color=colors[e.type]||'#aa98a8',badge=title,main=detail,badgeColor=null,scheduleColor=null,qualifier='';
  switch(e.type){
  case'control':badge=n.action==='on'?'add':'remove';badgeColor=n.action==='on'?'#a8dfbe':'#ff8f96';color='#75cbbb';main='ControlNet';break;
- case'prompt':badge=n.action==='off'?'remove':n.action==='on'?'add':'switch';badgeColor=n.action==='off'?'#ff8f96':n.action==='on'?'#a8dfbe':'#f2cf82';let p=packages.find(p=>p.id===n.pkg);scheduleColor=promptScheduleColor(p);color=scheduleColor;main=p?.name||'Prompt package';qualifier=p?.negative?'(negative)':'';break;
+ case'prompt':badge=n.action==='off'?'remove':n.action==='on'?'add':'switch';badgeColor=n.action==='off'?'#ff8f96':n.action==='on'?'#a8dfbe':'#f2cf82';let p=packages.find(p=>p.id===n.pkg);scheduleColor=promptScheduleColor(p);color=scheduleColor;main=p?.customName?p.name:p?.mode==='switch'?p.before+' → '+p.after:p?.body||'Prompt package';qualifier=p?.negative?'(negative)':'';break;
  case'change':
   if(n.setting==='cfg'){let value=Number(n.value),before=Number(previousCfg);badge=value>before?'CFG ↑':value<before?'CFG ↓':'CFG';color=value>before?'#a8dfbe':value<before?'#ff8f96':'#b9a2ff';main=before+' → '+value}
   else{badge=n.value==='on'?'add':'remove';badgeColor=n.value==='on'?'#a8dfbe':'#ff8f96';let pkg=packages.find(p=>p.id===n.package);scheduleColor=promptScheduleColor(pkg);color=scheduleColor;main=pkg?.name||'Package';qualifier=pkg?.negative?'(negative)':''}break;
- case'noise':badge=e.target>e.p?'skip':'noise';main='Sigma reset - σ '+e.from.toFixed(2)+' → '+e.to.toFixed(2);
+ case'noise':badge=e.target>e.p?'skip':'noise';main=(e.direct?'Set sigma · σ ':'Sigma reset - σ ')+e.from.toFixed(2)+' → '+(e.direct?n.target.slice(6):e.to.toFixed(2));
   if(n.mode&&n.mode!=='matched')main+=' · '+n.mode;
-  if(n.recovery==='custom')main+=' · +'+e.added+' steps';
+  if(n.recovery==='custom'||e.direct&&e.added)main+=' · +'+e.added+' steps';
   if(n.noiseSeed!=null&&n.noiseSeed!==''&&n.noiseSeed!=='auto')main+=' · seed '+n.noiseSeed;break;
  case'preview':badge='preview';main='Update preview';break;
  case'pause':badge='pause';main='Pause';break;
@@ -1056,7 +1215,7 @@ function quickStepItems(){
  let items=[],passItems=new Map(),pending=[];
  for(let [si,st] of stages.entries()){
   let rowIndex=si===0?rows.findIndex(e=>e.kind==='pass'&&e.stage===0):rows.findIndex(e=>e.type==='hires'&&e.stage===si);
-  let label=si===0?(st.img2img?'Img2img':'Base pass'):'Hires fix',info=si===0?config.sampler+' / '+config.scheduler+(st.img2img?' · '+Math.round(st.strength*100)+'% denoise · σ '+sigma(st,0).toFixed(2):''):st.scale+'× · '+Math.round(st.strength*100)+'% denoise';
+  let label=si===0?(st.img2img?'Img2img':'Base pass'):'Hires fix',info=si===0?config.sampler+' / '+config.scheduler+(st.img2img?' · '+Math.round(st.strength*100)+'% denoise · σ '+sigma(st,0).toFixed(2):''):st.scale+'× · '+Math.round(st.strength*100)+'% denoise'+(st.sampler||st.scheduler?' · '+passSampler(st)+' / '+passScheduler(st):'');
   passItems.set(si,{label,info,color:si?'#80e0d7':st.img2img?'#e3d765':'#85c8ff',target:si?'row:'+rowIndex:st.img2img?'row:'+rows.findIndex(e=>e.type==='img2img'):'pass:0',steps:[]});
  }
  let stage=-1;
@@ -1080,7 +1239,29 @@ function quickSummaryHtml(){
   return '<button type="button" class="quick-step" style="--quick-color:'+item.color+'" data-quick-jump="'+item.target+'" title="'+esc(detail)+'" aria-label="'+esc(item.label+' · '+detail)+'">'+esc(item.label)+'</button>'
  }).join('');
 }
+function renderProgressMarkers(){
+ // Match the fill's executed-step clock, including recovery steps and later passes.
+ const marks=new Map()
+ function add(step,kind){
+  if(!marks.has(step))marks.set(step,new Set())
+  marks.get(step).add(kind)
+ }
+ if(total>0)for(const e of plan){
+  if(e.type==='pause'||(e.type==='hires'&&uiSettings.pauseBeforeHires))add(e.global,'pause')
+  if(e.type==='noise'&&e.to>e.from)add(e.global,'sigma')
+  if(e.type==='hires')add(e.global,'hires')
+ }
+ const labels={pause:'Pause',sigma:'Sigma addition',hires:'Hiresfix start'}
+ const html=[]
+ for(const [step,kinds] of marks){
+  const types=[...kinds],label=types.map(k=>labels[k]).join(', ')+' at step '+step
+  const ticks=types.map(k=>'<span class="tick-'+k+'"></span>').join('')
+  html.push('<span class="progress-tick" role="img" aria-label="'+label+'" style="left:'+step/total*100+'%">'+ticks+'</span>')
+ }
+ $('#progressMarkers').innerHTML=html.join('')
+}
 function renderTimeline(){
+ renderProgressMarkers()
  if(dockMenuAnchor?.closest('#timeline'))closeDockMenu();
  let html='',scheduledCfg=0,passOpen=false;let tracks=promptTrackStates(rows),views=new Map(),leading=precedingRanges(rows);
  for(let [i,e] of rows.entries()){
@@ -1109,7 +1290,7 @@ function renderTimeline(){
 }
 function packageActive(p){let st=stages[activeStage]||stages[0],now=activeStep-plan.filter(e=>e.type==='step'&&e.stage<activeStage).length;if(!p.enabled||isHiresKey(p.key)!==(activeStage!==0))return false;if(p.parent&&packages.some(x=>x.id===p.parent)&&!packageActive(packages.find(x=>x.id===p.parent)))return false;if(overrides[p.id]!=null)return overrides[p.id];if(p.mode==='window')return now>=promptBoundary(p,st)&&now<promptBoundary({when:p.until,whenToken:p.untilToken},st);if(p.mode==='on')return now>=promptBoundary(p,st);if(p.mode==='off')return now<promptBoundary(p,st);return true}
 function updatePromptLabel(){let field=$('#masterPrompt');$('#promptModeLabel').classList.toggle('scrolled',field.scrollTop>1)}
-let promptDisplayedKey=null,promptDisplayedBranch=null,sliderView='prompts';
+let promptDisplayedKey=null,promptDisplayedBranch=null,promptDisplayedValue=null,sliderView='prompts';
 function sourcePromptPackage(p){
  if(!isHiresKey(p.key)||config.master[p.key]!=null)return p;
  return packages.find(q=>q.key===p.key.slice(2)&&q.start===p.start&&q.text===p.text)||p;
@@ -1192,14 +1373,20 @@ function loraSliderRow(l,i,disabled){
  let on=l.weight!==0;
  return '<div class="lorarow'+(on?'':' lora-off')+'" style="--row-color:#a7d6ff"><div class="timing-name-wrap"><button type="button" class="prompt-toggle" data-lora-toggle="'+i+'" aria-pressed="'+on+'" aria-label="'+esc((on?'Disable ':'Enable ')+l.name)+'" title="'+(on?'Set weight to zero':'Restore LoRA weight')+'" '+disabled+'>'+(on?'✓':'○')+'</button><span class="timing-name" title="'+esc(l.name)+'">'+esc(l.name)+'</span></div><input type="range" aria-label="'+esc(l.name+' weight')+'" min="'+Math.min(prefs.loraMin,l.weight)+'" max="'+Math.max(prefs.loraMax,l.weight)+'" step=".05" value="'+l.weight+'" data-lora="'+i+'" '+disabled+'><output>'+l.weight.toFixed(2)+'</output></div>';
 }
-function renderPackages(){
+function renderPackages(keepBlankDraft=false){
  if(!config.master)return;
  let key=currentMasterKey(),field=$('#masterPrompt'),value=masterText(key),switched=promptDisplayedKey!==key||promptDisplayedBranch!==branchID;
- if(field.value!==value||switched){field.value=value;if(switched)field.scrollTop=0;}
- promptDisplayedKey=key;promptDisplayedBranch=branchID;
+ const inherited=isHiresKey(key)&&config.master[key]==null
+ // Let the user type a replacement without reinserting base text mid-edit.
+ if(switched||field.value!==value&&!(keepBlankDraft&&inherited&&!field.value.trim())){field.value=value;if(switched)field.scrollTop=0;}
+ promptDisplayedKey=key;promptDisplayedBranch=branchID;promptDisplayedValue=field.value;
  // Inherited Hires fields show the effective text; edits make an independent field.
- $('#promptModeLabel').textContent=masterLabel(key);$('#promptModeLabel').title=isHiresKey(key)&&config.master[key]==null?'Inherited from base prompt until edited':'';
- field.setAttribute('aria-label',masterLabel(key)+' prompt');field.readOnly=running;updatePromptLabel();
+ $('#promptModeLabel').textContent=masterLabel(key)+(inherited?' · from base':'');$('#promptModeLabel').title=inherited?'Inherited from base prompt until edited':'';
+ field.setAttribute('aria-label',masterLabel(key)+' prompt')
+ // A read-only textarea can still take focus, without opening the keyboard.
+ // Don't carry that focus into the next editable session (or vice versa).
+ if(field.readOnly!==running){releasePromptFocus();field.readOnly=running}
+ updatePromptLabel()
  $('#cloneRegular').hidden=!isHiresKey(key)
  $('#negativeMode').setAttribute('aria-pressed',String(isNegativeKey(key)));$('#hiresMode').setAttribute('aria-pressed',String(isHiresKey(key)));
  let disabled=running?'disabled':'',list=packages.filter(p=>p.key===key);
@@ -1259,6 +1446,7 @@ function renderPackages(){
  document.querySelectorAll('[data-cfg-tag]').forEach(b=>b.onclick=()=>cfgTagDialog(cfgs[Number(b.dataset.cfgTag)],Number(b.dataset.cfgPart)));
 }
 function changePromptMode(which){
+ commitPromptField()
  let key=currentMasterKey(),negative=isNegativeKey(key),hires=isHiresKey(key);
  if(which==='negative')negative=!negative;else hires=!hires;
  config.promptView=(hires?'hr':'')+(negative?'negative':'positive');renderPackages();scheduleWorkspaceSave();
@@ -1299,16 +1487,13 @@ function canEditHires(){return !liveLock&&!running&&!decodingNow&&(activeStage==
 const expiredLatents=new Set()
 function expiredSelection(){return expiredLatents.has(config._live?.id)}
 function canHiresNow(){return !expiredSelection()&&!liveLock&&!running&&!decodingNow&&config._live?.sigma===0}
-function nextHiresScaleLimit(){
- const pass=plan.findLast(e=>e.stage===activeStage)
- const size=Math.max(config._live?.width||pass?.width||config.width,config._live?.height||pass?.height||config.height)
- return Math.max(1,Math.min(8,Math.floor(2048/size*10)/10))
-}
+// The recipe format accepts up to 8x per pass, independent of resolution.
+function nextHiresScaleLimit(){return 8}
 function repeatedHiresDraft(){
  const previous=stages.at(-1)
  if(!config.nextHires||config.nextHires.from!==previous.id){
   config.nextHires={from:previous.id,steps:previous.steps,cfg:previous.cfg,strength:previous.strength,
-   scale:Math.min(previous.scale,nextHiresScaleLimit()),upscaler:previous.upscaler||'Latent'}
+   scale:previous.scale,upscaler:previous.upscaler||'Latent'}
  }
  return config.nextHires
 }
@@ -1331,10 +1516,10 @@ function setHiresEnabled(enabled){
  recompileFuture();scheduleWorkspaceSave();return true;
 }
 const uiSettingsKey='forge-timeline-ui-settings-v1';
-let uiSettings={confirmCheckpoint:false,confirmTab:false,pauseBeforeHires:false};try{let x=JSON.parse(localStorage.getItem(uiSettingsKey)||'{}');uiSettings.segmented=x?.segmented===true;uiSettings.promptButtonsCollapsed=x?.promptButtonsCollapsed===true;uiSettings.confirmCheckpoint=x?.confirmCheckpoint===true;uiSettings.confirmTab=x?.confirmTab===true;uiSettings.pauseBeforeHires=x?.pauseBeforeHires===true}catch{}
-function renderUiSettings(){$("#segmentedOption").checked=!!uiSettings.segmented;refreshMemory().catch(failLive);$('#confirmCheckpointOption').checked=uiSettings.confirmCheckpoint;$('#confirmTabOption').checked=uiSettings.confirmTab;$('#pauseBeforeHiresOption').checked=uiSettings.pauseBeforeHires}
-for(let [id,key] of [['confirmCheckpointOption','confirmCheckpoint'],['confirmTabOption','confirmTab'],['pauseBeforeHiresOption','pauseBeforeHires'],['segmentedOption','segmented']])$('#'+id).onchange=e=>{uiSettings[key]=e.target.checked;try{localStorage.setItem(uiSettingsKey,JSON.stringify(uiSettings))}catch{}};
-const panelDefaults={scale:100,loraMin:-1,loraMax:2,showStyles:false,promptExtras:false,enableHiresPrompt:true,hiresInParams:true,lockedGenerate:true,ezScroll:true,performance:false}
+let uiSettings={confirmCheckpoint:false,pauseBeforeHires:false};try{let x=JSON.parse(localStorage.getItem(uiSettingsKey)||'{}');uiSettings.segmented=x?.segmented===true;uiSettings.promptButtonsCollapsed=x?.promptButtonsCollapsed===true;uiSettings.confirmCheckpoint=x?.confirmCheckpoint===true;uiSettings.pauseBeforeHires=x?.pauseBeforeHires===true}catch{}
+function renderUiSettings(){$("#segmentedOption").checked=!!uiSettings.segmented;refreshMemory().catch(failLive);$('#confirmCheckpointOption').checked=uiSettings.confirmCheckpoint;$('#pauseBeforeHiresOption').checked=uiSettings.pauseBeforeHires}
+for(let [id,key] of [['confirmCheckpointOption','confirmCheckpoint'],['pauseBeforeHiresOption','pauseBeforeHires'],['segmentedOption','segmented']])$('#'+id).onchange=e=>{uiSettings[key]=e.target.checked;if(key==='pauseBeforeHires')renderProgressMarkers();try{localStorage.setItem(uiSettingsKey,JSON.stringify(uiSettings))}catch{}};
+const panelDefaults={scale:100,loraMin:-1,loraMax:2,showStyles:false,promptExtras:false,enableHiresPrompt:true,hiresInParams:true,lockedGenerate:true,mirrorDock:false,ezScroll:true,performance:false}
 function panelPreferences(input){
  const result={}
  for(const [key,value] of Object.entries(panelDefaults))result[key]=typeof input?.[key]===typeof value?input[key]:value
@@ -1523,7 +1708,7 @@ function renderControl(){
  check('cnExact','Exact scheduler steps',u.exact)+
  descriptor('processor_res','Preprocessor resolution',64,2048,8)+descriptor('threshold_a','Threshold A',-1,4096,1)+descriptor('threshold_b','Threshold B',-1,4096,1)+
  '<button id="cnDetect" '+(!u.key?'disabled':'')+'>Preview preprocessor</button><small id="cnDetectStatus"></small><img id="cnDetected" hidden alt="Preprocessed image">'+nativeRadio('cnMode','Control Mode',cat.modes,u.control_mode)+nativeRadio('cnResize','Resize Mode',cat.resize,u.resize_mode)+
- (cat.seeds?check('cnVary','Vary preprocessor per image',u.vary_seed)+'<label>Preprocessor seed (−1 for image seed)<input id="cnSeed" type="number" min="-1" max="4294967295" value="'+u.seed+'"></label>':''))
+ (cat.seeds?check('cnVary','Vary preprocessor per image',u.vary_seed)+'<label>Preprocessor seed<div class="row"><input id="cnSeed" type="number" min="-1" max="4294967295" value="'+u.seed+'">'+rollButton('rollControlSeed')+'</div></label>':''))
  $('#cnEnabled').onchange=e=>{u.enabled=e.target.checked;commit()}
  $('#cnPixel').onchange=e=>{u.pixel_perfect=e.target.checked;commit();renderControl()}
  $('#cnExact').onchange=e=>{u.exact=e.target.checked;commit();renderControl()}
@@ -1539,7 +1724,9 @@ function renderControl(){
  root.querySelectorAll('[data-control]').forEach(el=>el.onchange=()=>{u[el.dataset.control]=el.value;if(el.dataset.control==='module'){resetPreprocessor();commit();renderControl()}else commit()})
  for(const [name,key] of [['cnMode','control_mode'],['cnResize','resize_mode']])root.querySelectorAll('input[name="'+name+'"]').forEach(el=>el.onchange=()=>{u[key]=el.value;commit()})
  for(const k of ['weight','processor_res','threshold_a','threshold_b'])bindNativeSlider(root,'cn_'+k,v=>{u[k]=v;commit()})
- if(cat.seeds){$('#cnSeed').onchange=e=>{if(e.target.checkValidity()){u.seed=e.target.valueAsNumber;commit()}};$('#cnVary').onchange=e=>{u.vary_seed=e.target.checked;commit()}}
+ if(cat.seeds){
+  bindRoll('rollControlSeed','cnSeed',()=>{u.seed=-1;u.randomSeed=true;u.vary_seed=false;$('#cnVary').checked=false;commit()})
+  $('#cnSeed').onchange=e=>{if(e.target.checkValidity()){u.seed=e.target.valueAsNumber;if(u.seed===-1)u.randomSeed=true;else delete u.randomSeed;commit()}};$('#cnVary').onchange=e=>{u.vary_seed=e.target.checked;commit()}}
  const x=$('#cnStart'),y=$('#cnEnd'),xn=$('#cnStartNum'),yn=$('#cnEndNum'),track=x.parentNode
  function rangeChanged(el,save){
   let a=Number(x.value),b=Number(y.value)
@@ -1564,8 +1751,9 @@ function renderControl(){
   const width=pass?.width??config.width,height=pass?.height??config.height
   button.disabled=true;status.textContent='Running preprocessor…';image.hidden=true
   try{
-   const result=await apiLive({action:'controlDetect',unit:u,width,height,seed:Number(u.seed>=0?u.seed:st.seed??config.seed)})
-   if(root.contains(status)&&JSON.stringify(u)===snapshot){image.src='data:image/png;base64,'+result.preview;image.hidden=false;status.textContent='Preprocessor preview'}
+   const seed=u.randomSeed&&u.seed===-1?Number(newGenerationSeed({})):Number(u.seed>=0?u.seed:st.seed??config.seed)
+   const result=await apiLive({action:'controlDetect',unit:u,width,height,seed})
+   if(root.contains(status)&&JSON.stringify(u)===snapshot){image.src='data:image/png;base64,'+result.preview;image.hidden=false;status.textContent='Preprocessor preview · Seed '+seed}
   }catch(error){status.textContent=error.message}finally{button.disabled=false}
  }
  $('#cnClear').onclick=()=>{u.key='';commit();renderControl()}
@@ -1598,7 +1786,7 @@ function renderLumex(){
  field('lumGrid')+field('lumAmount')+field('lumContrast')+'<label>Splotch mode<select id="lumInterp">'+panelOptions(['nearest','bilinear','bicubic'],interp)+'</select></label></div>'+
  field('lumStrength')+field('lumDenoise')+field('lumLegacy')+
  '<details class="native-group"><summary>Prompt tag</summary><label>Tag<input id="lumTag" value="'+esc(tag||'<lumex:mode=tonal:lum=0:strength=1>')+'"></label></details><div class="panel-top"><button id="lumApply">Add / update prompt tag</button><button id="lumRemove">Remove</button></div>'+
- '<details class="native-group"><summary>Reference / influence preview</summary><div class="native-pair"><label>Width<input id="lumWidth" type="number" min="64" max="2048" step="8" value="'+clamp(config.width,64,2048)+'"></label><label>Height<input id="lumHeight" type="number" min="64" max="2048" step="8" value="'+clamp(config.height,64,2048)+'"></label></div><label>Preview seed<input id="lumSeed" type="number" min="-1" max="4294967295" value="'+esc(config.seed??-1)+'"></label><button id="lumPreview">Generate preview</button><small id="lumStatus">Grayscale proxy, not a generated image.</small><div id="lumImages" class="native-pair" hidden><figure><img id="lumReference" alt="Reference"><figcaption>Reference</figcaption></figure><figure><img id="lumInfluence" alt="Influence"><figcaption>Influence</figcaption></figure></div></details>'
+ '<details class="native-group"><summary>Reference / influence preview</summary><div class="native-pair"><label>Width<input id="lumWidth" type="number" min="64" max="2048" step="8" value="'+clamp(config.width,64,2048)+'"></label><label>Height<input id="lumHeight" type="number" min="64" max="2048" step="8" value="'+clamp(config.height,64,2048)+'"></label></div><label>Preview seed<div class="row"><input id="lumSeed" type="number" min="-1" max="4294967295" value="'+esc(config.seed??-1)+'">'+rollButton('rollLumSeed')+'</div></label><button id="lumPreview">Generate preview</button><small id="lumStatus">Grayscale proxy, not a generated image.</small><div id="lumImages" class="native-pair" hidden><figure><img id="lumReference" alt="Reference"><figcaption>Reference</figcaption></figure><figure><img id="lumInfluence" alt="Influence"><figcaption>Influence</figcaption></figure></div></details>'
  function selectedMode(){return root.querySelector('input[name="lumMode"]:checked').value}
  function visibility(){const m=selectedMode();$('#lumSplotches').hidden=!$('#lumPattern').checked;$('#lumDenoise').parentNode.hidden=m!=='tonal';$('#lumLegacy').parentNode.hidden=m!=='legacy'}
  function sync(){
@@ -1620,6 +1808,7 @@ function renderLumex(){
   update(value)
  }
  $('#lumRemove').onclick=()=>update('')
+ bindRoll('rollLumSeed','lumSeed')
  $('#lumPreview').onclick=async()=>{
   const status=$('#lumStatus'),button=$('#lumPreview'),inputs=['lumWidth','lumHeight','lumSeed'].map(id=>$('#'+id))
   if(inputs.some(el=>!el.reportValidity()||!el.value))return
@@ -1629,6 +1818,7 @@ function renderLumex(){
    const data=await apiLive({action:'lumexPreview',tag:$('#lumTag').value,width,height,seed})
    if(!root.contains(status))return
    $('#lumReference').src='data:image/png;base64,'+data.reference;$('#lumInfluence').src='data:image/png;base64,'+data.influence
+   if(seed===-1&&inputs[2].value==='-1')inputs[2].value=data.seed
    $('#lumImages').hidden=false;status.textContent='Seed '+data.seed+' · grayscale proxy'
   }catch(error){status.textContent=error.message}finally{button.disabled=false}
  }
@@ -1769,12 +1959,14 @@ function applyPanelPrefs(){
  shell.style.zoom=prefs.scale/100
  shell.style.setProperty('--prompt-focus-font-size',promptFocusFontSize(prefs.scale)+'px')
  $('#scaleOutput').textContent=prefs.scale+'%'
- for(const [key,value] of Object.entries(prefs))if(key!=='scale')$('#pref_'+key)[typeof value==='boolean'?'checked':'value']=value
+ for(const [key,value] of Object.entries(prefs))if(key!=='scale'&&key!=='mirrorDock')$('#pref_'+key)[typeof value==='boolean'?'checked':'value']=value
  $('#promptExtras').hidden=!prefs.promptExtras
  $('#stylePicker').hidden=!prefs.showStyles
  $('#hiresMode').hidden=!prefs.enableHiresPrompt
  if(!prefs.enableHiresPrompt&&isHiresKey(currentMasterKey()))changePromptMode('hires')
  document.body.classList.toggle('hide-collapsed-run',!prefs.lockedGenerate)
+ $('#pref_mirrorDock').setAttribute('aria-pressed',String(prefs.mirrorDock))
+ $('.generation-dock').classList.toggle('dock-mirrored',prefs.mirrorDock)
  $('#remoteScroll').hidden=!prefs.ezScroll
  $('#dockInner').classList.toggle('no-ez-scroll',!prefs.ezScroll)
  $('#performanceLog').hidden=!prefs.performance
@@ -1790,7 +1982,8 @@ function changePrefs(delta){
  try{prefs=panelPreferences({...prefs,...delta});savePanels();applyPanelPrefs()}
  catch(error){alert(error.message);applyPanelPrefs()}
 }
-for(const [key,value] of Object.entries(panelDefaults))if(key!=='scale')$('#pref_'+key).onchange=e=>changePrefs({[key]:typeof value==='boolean'?e.target.checked:e.target.valueAsNumber})
+for(const [key,value] of Object.entries(panelDefaults))if(key!=='scale'&&key!=='mirrorDock')$('#pref_'+key).onchange=e=>changePrefs({[key]:typeof value==='boolean'?e.target.checked:e.target.valueAsNumber})
+$('#pref_mirrorDock').onclick=()=>changePrefs({mirrorDock:!prefs.mirrorDock})
 $('#scaleDown').onclick=()=>changePrefs({scale:Math.max(80,prefs.scale-5)})
 $('#scaleUp').onclick=()=>changePrefs({scale:Math.min(120,prefs.scale+5)})
 $('#exportSettings').onclick=()=>{
@@ -1804,9 +1997,9 @@ $('#settingsFile').onchange=async e=>{
   const input=JSON.parse(await e.target.files[0].text())
   if(!input.panels||typeof input.panels!=='object'||Array.isArray(input.panels))throw Error('Choose a Timeline settings export.')
   prefs=panelPreferences(input.panels)
-  for(const key of ['segmented','confirmCheckpoint','confirmTab','pauseBeforeHires','promptButtonsCollapsed'])if(typeof input[key]==='boolean')uiSettings[key]=input[key]
+  for(const key of ['segmented','confirmCheckpoint','pauseBeforeHires','promptButtonsCollapsed'])if(typeof input[key]==='boolean')uiSettings[key]=input[key]
   selectedPanels={txt2img:input.selectedPanels?.txt2img,img2img:input.selectedPanels?.img2img}
-  savePanels();setPromptButtonsCollapsed(uiSettings.promptButtonsCollapsed,false);renderUiSettings();applyPanelPrefs()
+  savePanels();setPromptButtonsCollapsed(uiSettings.promptButtonsCollapsed,false);renderUiSettings();renderProgressMarkers();applyPanelPrefs()
  }catch(error){alert(error.message)}
  e.target.value=''
 }
@@ -1871,6 +2064,8 @@ function syncImg2imgLocks(){
  let msg=!editable?'Reset this branch before changing its initial image or noise.':enabled?'Image-to-image enabled. Select a source before generating.':'Enable the checkbox to apply these settings to the timeline.';
  if($('#imgModeNotice').textContent!==msg)$('#imgModeNotice').textContent=msg;
 }
+// Keep sliders precise at ordinary sizes and extend their range on commit.
+function resolutionRange(value){return Math.max(2048,Math.ceil((Number(value)+256)/1024)*1024)}
 function imgReadout(){
  let draft=clamp(Number($('#imgStrength').value),1,100)/100;
  $('#imgStrengthValue').textContent=Math.round(draft*100)+'%';
@@ -1881,7 +2076,7 @@ function imgReadout(){
 function renderImg2imgSettings(){
  normalizeImg2img();let source=config.img2imgImage,img=$('#imgSourcePreview');
  $('#imgStrength').value=Math.round(config.img2imgStrength*100);$('#imgResize').value=config.img2imgResize;
- for(let [id,key] of [['imgWidth','width'],['imgHeight','height']]){let el=$('#'+id);el.min=Math.min(64,config[key]);el.max=Math.max(2048,config[key]);el.value=config[key]}
+ for(let [id,key] of [['imgWidth','width'],['imgHeight','height']]){let el=$('#'+id);el.min=Math.min(64,config[key]);el.max=resolutionRange(config[key]);el.value=config[key]}
  img.hidden=!source;$('#imgSourceEmpty').hidden=!!source;
  if(source&&img.getAttribute('src')!==source.data)img.src=source.data;if(!source)img.removeAttribute('src');
  $('#imgSourceName').textContent=source?source.name+' · '+source.width+'×'+source.height:'';
@@ -1899,7 +2094,7 @@ $('#imgStrength').onchange=e=>{if(!canEditImg2img())return;config.img2imgStrengt
 $('#imgResize').onchange=e=>{if(!canEditImg2img())return;config.img2imgResize=e.target.value;updateImg2img()};
 for(let [id,key] of [['imgWidth','width'],['imgHeight','height']])$('#'+id).onchange=e=>{if(!canEditImg2img())return;config[key]=Number(e.target.value);updateImg2img()};
 $('#imgSourceClear').onclick=()=>{if(!canEditImg2img())return;config.img2imgImage=null;updateImg2img()};
-$('#imgUseSize').onclick=()=>{if(!canEditImg2img()||!config.img2imgImage)return;let img=config.img2imgImage;config.width=clamp(Math.round(img.width/8)*8,64,2048);config.height=clamp(Math.round(img.height/8)*8,64,2048);updateImg2img()};
+$('#imgUseSize').onclick=()=>{if(!canEditImg2img()||!config.img2imgImage)return;let img=config.img2imgImage;config.width=Math.max(64,Math.round(img.width/8)*8);config.height=Math.max(64,Math.round(img.height/8)*8);updateImg2img()};
 $('#imgSourceFile').onchange=async e=>{
  let file=e.target.files?.[0];e.target.value='';if(!file||!canEditImg2img())return;
  let branch=branchID;
@@ -1915,20 +2110,47 @@ function sliderMarkup(kind,key,label,value,min,max,step,locked){
  return '<label><span class="sliderhead">'+esc(label)+'<output>'+esc(val)+'</output></span><input class="setting-slider" data-'+kind+'="'+key+'" type="range" min="'+lo+'" max="'+hi+'" step="'+step+'" value="'+esc(val)+'" '+(locked?'disabled':'')+'></label>';
 }
 function bindSliderReadout(el){if(el.type==='range')el.oninput=()=>{let output=el.closest('label')?.querySelector('output');if(output)output.textContent=el.value}}
+function hiresOverrideFields(st,passLocked,prefix,rollId){
+ const selectors=['sampler','scheduler'].map(key=>{
+  const label=key==='sampler'?'Sampler':'Scheduler'
+  return '<label>'+label+'<select id="'+prefix+label+'" '+(passLocked?'disabled':'')+'><option value="">Inherit base ('+esc(config[key])+')</option>'+panelOptions(samplingChoices[key],st[key])+'</select></label>'
+ }).join('')
+ const seedField='<label class="wide">Seed<div class="row"><input style="flex:1;min-width:0" id="'+prefix+'Seed" type="text" inputmode="numeric" autocomplete="off" placeholder="Inherit base seed" value="'+esc(st.seed??'')+'" '+(passLocked?'disabled':'')+' aria-describedby="'+prefix+'SeedError">'+rollButton(rollId,passLocked)+'</div></label><span id="'+prefix+'SeedError" class="wide" role="alert" hidden></span>'
+ return selectors+seedField
+}
 function renderHiresSettings(){
  const enabled=stages.length>1,st=hiresDraft(),locked=!canEditHires(),checkbox=$('#hiresEnabled')
  // Any unattached template (first or repeated hires) edits only the next
  // pass. Never mutate the completed stage, even if restored from a gallery.
  const draft=!stages.includes(st),next=activeStage>0||canHiresNow(),passIndex=draft?stages.length:stages.indexOf(st)
- const limit=draft?nextHiresScaleLimit():8
- if(draft)st.scale=Math.min(st.scale,limit)
+ const limit=nextHiresScaleLimit()
  checkbox.checked=enabled;checkbox.disabled=!canToggleHires()
  $('.hirescheck').hidden=activeStage>0
  $('#hiresSettingsTitle').textContent=next?'Next Hiresfix':'Hires fix'
  const updateSummary=()=>{$('#hiresSummary').textContent=(next?'Pass '+passIndex+' · ':'')+st.scale+'× · '+st.steps+' steps'+(!enabled&&!next?' · Off':'')}
  updateSummary()
  let fields=[['scale','Upscale','number','0.1',1,limit],['strength','Denoising strength','number','0.05',.01,1],['steps','Steps','range','1',1,300],['cfg','CFG','range','0.1',0,30],['upscaler','Upscaler','select']];
- $('#hiresFields').innerHTML=fields.map(([k,label,type,step,min,max])=>type==='range'?sliderMarkup('hires',k,label,st[k],min,max,step,locked):type==='select'?'<label class="wide">'+label+'<select data-hires="'+k+'" '+(locked?'disabled':'')+'>'+upscalerOptions(st[k])+'</select></label>':'<label '+(k==='upscaler'?'class="wide"':'')+'>'+label+'<input data-hires="'+k+'" type="'+type+'" '+(type==='number'?'step="'+step+'" min="'+min+'" max="'+max+'"':'')+' value="'+esc(st[k]??'Latent')+'" '+(locked?'disabled':'')+'></label>').join('');
+ $('#hiresFields').innerHTML=fields.map(([k,label,type,step,min,max])=>type==='range'?sliderMarkup('hires',k,label,st[k],min,max,step,locked):type==='select'?'<label class="wide">'+label+'<select data-hires="'+k+'" '+(locked?'disabled':'')+'>'+upscalerOptions(st[k])+'</select></label>':'<label '+(k==='upscaler'?'class="wide"':'')+'>'+label+'<input data-hires="'+k+'" type="'+type+'" '+(type==='number'?'step="'+step+'" min="'+min+'" max="'+max+'"':'')+' value="'+esc(st[k]??'Latent')+'" '+(locked?'disabled':'')+'></label>').join('')+hiresOverrideFields(st,locked,'nextH','rollNextHiresSeed')
+ // An immediate repeat launches without opening the node editor. Give
+ // the next-pass draft the same optional overrides, defaulting to base.
+ function changeOverride(key,field){
+  if(!canEditHires())return
+  const value=field.value.trim()
+  if(key==='seed'&&value!==''&&!validSeedOption(value)){
+   field.value=String(st.seed??'')
+   failLive(Error('Invalid Hiresfix seed. Restored the previous setting. Use −1, a seed from 0 to 4294967295, or leave blank.'))
+   return
+  }
+  if(value==='')delete st[key]
+  else st[key]=key==='seed'?Number(value):value
+  if(!draft)recompileFuture()
+  scheduleWorkspaceSave()
+ }
+ for(const label of ['Sampler','Scheduler','Seed']){
+  const field=$('#nextH'+label)
+  field.onchange=()=>changeOverride(label.toLowerCase(),field)
+ }
+ bindRoll('rollNextHiresSeed','nextHSeed',()=>changeOverride('seed',$('#nextHSeed')))
  $('#hiresFields').querySelectorAll('[data-hires]').forEach(el=>{bindSliderReadout(el);el.onchange=()=>{
   if(!canEditHires())return
   let k=el.dataset.hires,old=st.steps,field=fields.find(f=>f[0]===k);
@@ -1948,6 +2170,7 @@ function swapResolution(){
 function toggleSeedLock(){
  if(liveLock||running||decodingNow)return
  config.seedLocked=!config.seedLocked
+ delete config.randomNextSeed
  configUI();uiState();scheduleWorkspaceSave()
 }
 function resetSeed(){
@@ -1956,7 +2179,53 @@ function resetSeed(){
  // The current latent belongs to its original seed. Reset only a fresh
  // request's seed, or unlock New to select a fresh random seed next time.
  if(canEditImg2img()&&!config._live)config.seed='-1'
+ else config.randomNextSeed=true
  configUI();uiState();scheduleWorkspaceSave()
+}
+// Resolve once per submitted generation. Store concrete values in both the
+// editable tags and the snapshot so a resumed checkpoint reuses the same noise.
+function rollPendingSeeds(){
+ const used=new Set([Number(config.seed)]),rolled=[]
+ for(const st of stages){
+  used.add(st.seed);used.add(st.control?.seed)
+  for(const n of st.nodes)used.add(Number(n.type==='seed'?n.value:n.noiseSeed))
+ }
+ function roll(){
+  let seed
+  do{seed=crypto.getRandomValues(new Uint32Array(1))[0]}while(used.has(seed))
+  used.add(seed);rolled.push(seed)
+  return seed
+ }
+ for(const [i,st] of stages.entries()){
+  if(i&&st.seed===-1)st.seed=roll()
+  if(st.control?.enabled&&st.control.randomSeed&&st.control.seed===-1){
+   st.control.seed=roll()
+   delete st.control.randomSeed
+  }
+ }
+ // The same HR tag may appear in both prompts. Match copies by occurrence,
+ // while giving separate nodes at the same position independent seeds.
+ const copies=new Map()
+ for(const key of ['positive','hrpositive']){
+  let text=config.master[key]
+  if(!text)continue
+  const tags=[...extensionTags(text,key).filter(t=>t.type==='seed'&&t.value===-1),
+   ...resetSource(text).filter(t=>t.noiseSeed==='-1')].sort((a,b)=>a.start-b.start)
+  for(const t of tags){
+   if(!stages[t.pass]||(!t.pass&&key==='hrpositive'))continue
+   const matches=copies.get(t.text)||[]
+   const seed=key==='hrpositive'&&matches.length?matches.shift():roll()
+   if(key==='positive'){matches.push(seed);copies.set(t.text,matches)}
+   const replacement=t.type==='seed'?t.text.replace(/:\s*-1\s*:/,':'+seed+':'):t.text.replace(/:seed=-1(?=:|>)/g,':seed='+seed)
+   const node=stages[t.pass].nodes.find(n=>n.tagKey===key&&n.tag===t.text)
+   if(node)node.tag=replacement
+   t.replacement=replacement
+  }
+  for(const t of tags.reverse())if(t.replacement)text=text.slice(0,t.start)+t.replacement+text.slice(t.end)
+  config.master[key]=text
+ }
+ if(rolled.length)syncHiresTags()
+ return rolled
 }
 function newGenerationSeed(c){
  return c.seedLocked&&String(c.seed).trim()!==''&&Number.isInteger(Number(c.seed))&&Number(c.seed)>=0&&Number(c.seed)<2**32
@@ -1964,13 +2233,13 @@ function newGenerationSeed(c){
 }
 function configUI(){
  renderImg2imgSettings();renderHiresSettings();$('#configSummary').textContent=config.width+'×'+config.height+' · '+config.sampler;
- let locked=!!(running||paused||activeStep),options=[['steps','Base steps','range',1,300,1],['cfg','CFG','range',0,30,.1],['sampler','Sampler','text'],['scheduler','Scheduler','text'],['width','Width','range',64,2048,8],['height','Height','range',64,2048,8],['seed','Seed','text'],['model','Model','text']];
- const choices={sampler:['Euler','Euler a'],scheduler:['Automatic','Karras','Exponential','Normal','Simple','SGM Uniform']}
- $('#configFields').innerHTML=options.map(([key,label,type,min,max,step])=>key==='width'?'<div class="wide resolution-controls">'+sliderMarkup('config','width','Width',config.width,64,2048,8,locked)+'<button type="button" id="swapResolution" aria-label="Swap width and height" title="Swap horizontal and vertical resolution" '+(locked?'disabled':'')+'>⇄</button>'+sliderMarkup('config','height','Height',config.height,64,2048,8,locked)+'</div>':key==='height'?'':key==='seed'?'<div class="wide seed-controls"><label>Seed<input inputmode="numeric" data-config="seed" type="text" value="'+esc(config.seed)+'" '+(locked?'disabled':'')+'></label><button type="button" id="seedLock" aria-pressed="'+!!config.seedLocked+'" title="Keep this seed when starting New" '+(liveLock||running||decodingNow?'disabled':'')+'>'+(config.seedLocked?'Locked':'Lock')+'</button><button type="button" id="seedReset" title="Unlock and select a random seed for the next generation" '+(liveLock||running||decodingNow?'disabled':'')+'>Reset</button></div>':choices[key]?'<label>'+label+'<select '+(locked?'disabled':'')+' data-config="'+key+'">'+[...new Set([config[key],...choices[key]])].map(v=>'<option>'+esc(v)+'</option>').join('')+'</select></label>':type==='range'?sliderMarkup('config',key,label,config[key],min,max,step,locked):'<label>'+label+'<input '+(locked?'disabled':'')+' data-config="'+key+'" type="'+type+'" value="'+esc(config[key])+'"></label>').join('');
+ let locked=!!(running||paused||activeStep),options=[['steps','Base steps','range',1,300,1],['cfg','CFG','range',0,30,.1],['sampler','Sampler','text'],['scheduler','Scheduler','text'],['width','Width','range',64,resolutionRange(config.width),8],['height','Height','range',64,resolutionRange(config.height),8],['seed','Seed','text'],['model','Model','text']];
+ const choices=samplingChoices
+ $('#configFields').innerHTML=options.map(([key,label,type,min,max,step])=>key==='width'?'<div class="wide resolution-controls">'+sliderMarkup('config','width','Width',config.width,64,resolutionRange(config.width),8,locked)+'<button type="button" id="swapResolution" aria-label="Swap width and height" title="Swap horizontal and vertical resolution" '+(locked?'disabled':'')+'>⇄</button>'+sliderMarkup('config','height','Height',config.height,64,resolutionRange(config.height),8,locked)+'</div>':key==='height'?'':key==='seed'?'<div class="wide seed-controls"><label>Seed<input inputmode="numeric" data-config="seed" type="text" value="'+esc(config.randomNextSeed?'-1':config.seed)+'" '+(locked?'disabled':'')+'></label><button type="button" id="seedLock" aria-pressed="'+!!config.seedLocked+'" title="Keep this seed when starting New" '+(liveLock||running||decodingNow?'disabled':'')+'>'+(config.seedLocked?'Locked':'Lock')+'</button><button type="button" id="seedReset" title="Unlock and select a random seed for the next generation" '+(liveLock||running||decodingNow?'disabled':'')+'>−1</button></div>':choices[key]?'<label>'+label+'<select '+(locked?'disabled':'')+' data-config="'+key+'">'+[...new Set([config[key],...choices[key]])].map(v=>'<option>'+esc(v)+'</option>').join('')+'</select></label>':type==='range'?sliderMarkup('config',key,label,config[key],min,max,step,locked):'<label>'+label+'<input '+(locked?'disabled':'')+' data-config="'+key+'" type="'+type+'" value="'+esc(config[key])+'"></label>').join('');
  $('#swapResolution').onclick=swapResolution
  $('#seedLock').onclick=toggleSeedLock
  $('#seedReset').onclick=resetSeed
- $('#configFields').insertAdjacentHTML('beforeend','<div class="wide info">SDXL · Euler / Euler a · select the model in Forge · Imported RNG: '+esc(config.rng)+' · '+(imported.Version?'Version '+esc(imported.Version):'')+' '+(stages[1]?.reported?'· Hires reset count in metadata: '+stages[1].reported:'')+'</div>');
+ $('#configFields').insertAdjacentHTML('beforeend','<div class="wide info">SDXL · '+samplingChoices.sampler.join(' / ')+' · select the model in Forge · Imported RNG: '+esc(config.rng)+' · '+(imported.Version?'Version '+esc(imported.Version):'')+' '+(stages[1]?.reported?'· Hires reset count in metadata: '+stages[1].reported:'')+'</div>');
  document.querySelectorAll('[data-config]').forEach(el=>{if(el.dataset.config==='model'){el.disabled=true;el.value=config._live?config.model:'Current Forge model'}bindSliderReadout(el);el.onchange=()=>{let k=el.dataset.config;config[k]=el.type==='range'?number(el.value,config[k]):el.value;if(k==='steps'){let st=stages[0],old=st.steps;st.steps=clamp(Math.round(config.steps),1,300);st.nodes.forEach(n=>{if(n.clock==='scheduler')n.at=n.type==='render'&&n.at===old?st.steps:clamp(n.at,0,st.steps)})}if(k==='cfg')stages[0].cfg=config.cfg;if(k==='steps')syncTagNodes();draw()}})
 }
 function stateAt(){
@@ -1981,7 +2250,7 @@ function stateAt(){
  }
  return plan[cursor-1]||{stage:0,global:0,local:0,to:stages[0].img2img?0:sigma(stages[0],0),width:config.width,height:config.height}}
 function canResumeMany(){return many?.status==='paused'&&many.generation===config.generationId}
-function uiState(){
+function uiState({save=true}={}){
  if(appView==='settings'){
   $('#nativePanel').disabled=running||liveLock
   $('#panelExtension').disabled=running||liveLock||panelsBusy
@@ -1997,11 +2266,12 @@ function uiState(){
  $('#extendBtn').disabled=expiredSelection()||running||decodingNow||config._live?.sigma!==0||!finished
  $('#hiresNow').disabled=!canHiresNow()
  $('#seedDisplay').textContent=config.seed
- $('#hiresEnabled').disabled=!canToggleHires();$('#hiresFields').querySelectorAll('input,select').forEach(el=>el.disabled=!canEditHires());$('#renderBtn').disabled=expiredSelection()||running||decodingNow||backgroundRuns.size>0||!config._live;$('#resetBtn').disabled=running||decodingNow;$('#importBtn').disabled=running;$('#checkpointBtn').disabled=!canSaveDockCheckpoint();updateActiveTabLabel();updateDockControls();scheduleWorkspaceSave()}
+ $('#hiresEnabled').disabled=!canToggleHires();$('#hiresFields').querySelectorAll('input,select').forEach(el=>el.disabled=!canEditHires());$('#renderBtn').disabled=expiredSelection()||running||decodingNow||backgroundRuns.size>0||!config._live;$('#resetBtn').disabled=running||decodingNow;$('#importBtn').disabled=running;$('#checkpointBtn').disabled=!canSaveDockCheckpoint();updateActiveTabLabel();updateDockControls();if(save)scheduleWorkspaceSave()}
 function draw(){syncHiresTags();compile();renderTimeline();renderPackages();configUI();uiState();renderSaves();if(workspaceReady){syncActiveTab();renderWorkspaceTabs();scheduleWorkspaceSave()}}
-let sourcePreviewCache=new Map(),paintRevision=0,paintedPreviewBranch=null,paintedPreviewSpec=null;
-function previewMatchesSnapshot(snap){return !!snap.config._live&&paintedPreviewSpec?.record===snap.config._live.id&&paintedPreviewBranch===snap.branchID}
-function ensureCurrentPreview(){if(!previewMatchesSnapshot(takeSnapshot()))repaint()}
+let paintRevision=0,paintedPreviewBranch=null,paintedPreviewSpec=null;
+function ensureCurrentPreview(){
+ if(!config._live||paintedPreviewSpec?.record!==config._live.id||paintedPreviewBranch!==branchID)repaint()
+}
 // A segment ends at the next timeline event. Forge owns the latent and RNG.
 let liveLock=false, lastDigest='',lastOutputError=''
 function failLive(error){
@@ -2049,7 +2319,7 @@ function settingsAt(e,ctx={overrides,cfg:liveCfg}){
  const prompt=k=>si||Object.keys(ctx.overrides).length?resolveText(key+k,st,e.local-1,ctx.overrides):
    removeExtensionTags(maskPromptComments(masterText(k))).replace(/<(?:(?:hr\d*)?(?:reset|rewind|cfg)|hr\d*fix)\s*:[^>]*>/gi,'').trim()
  return {prompt:stripImgSource(stripLuminanceRanges(stripLumex(prompt('positive')))).trim()||' ',negative_prompt:prompt('negative'),
- steps:st.steps,width:e.width,height:e.height,seed:Number(st.seed??config.seed),sampler_name:config.sampler.trim(),scheduler:config.scheduler.trim(),cfg_scale:Number(ctx.cfg??st.cfg)}
+ steps:st.steps,width:e.width,height:e.height,seed:Number(st.seed??config.seed),sampler_name:passSampler(st).trim(),scheduler:passScheduler(st).trim(),cfg_scale:Number(ctx.cfg??st.cfg)}
 }
 function readImageFile(file){
  return new Promise((ok,no)=>{
@@ -2141,7 +2411,6 @@ async function paintLive(render=false,saved=null,record=false,decoded=false){
  if($('#dockImage').getAttribute('src')!==src){dockZoom.reset();$('#dockImage').src=src}$('#dockImage').hidden=false
  const spec=saved||{step:activeStep,sigma:rec?.sigma??0,width:c.width,height:c.height,seed:config.seed,latentKey,lastNoiseSeed,record:id,render,decoded,format:fmt,metadata:id?currentMetadata(activeStage):null,folder:stages[0].img2img?'img2img':'txt2img',branch:branchName}
  previewSpec=copyState(spec);paintedPreviewBranch=branchID;paintedPreviewSpec=copyState(spec)
- lastPreview=spec.step
  const matches=g=>!!id&&g.spec.record===id&&!!g.spec.decoded===decoded
  gallerySelected=(gallery.find(g=>g.id===gallerySelected&&matches(g))||gallery.find(g=>g.branchTab===branchID&&matches(g))||gallery.find(matches)||startingSlot({branchID,config}))?.id??null
  if(record&&id){
@@ -2153,20 +2422,31 @@ async function paintLive(render=false,saved=null,record=false,decoded=false){
  refreshDockLightbox()
 }
 function repaint(...args){return paintLive(...args).catch(failLive)}
+function saveBrowserIndex(){
+ const warning=$('#browserIndexWarning')
+ try{
+  localStorage.setItem('timeline-browser-v2',JSON.stringify(viewerSamples.filter(x=>x.file.length===32)))
+  warning.hidden=true
+ }catch{
+  warning.hidden=false
+ }
+}
 function addToBrowser(id,folder,decoded=false,snapshot=null){
- if(!id)return
+ if(!id||viewerSamples.some(x=>x.file===id&&x.folder===folder&&!!x.decoded===decoded))return
  const existing=viewerSamples.find(x=>x.file===id&&!!x.decoded===decoded)
  const spec=snapshot||(previewSpec?.record===id?previewSpec:null)
  const m=metadata(spec?.metadata||currentMetadata())
  const item=existing?{...existing,folder}:{file:id,decoded,format:imageFormat(spec?.format),name:(spec?.branch||branchName)+' · '+(spec?.step??activeStep)+' · '+id.slice(0,6)+(decoded?' · latent':''),folder,fields:m.fields,prompt:m.pos,negative:m.negative,width:spec?.width||config.width,height:spec?.height||config.height,strength:config.img2imgStrength||.5}
- if(!viewerSamples.some(x=>x.file===id&&x.folder===folder&&!!x.decoded===decoded))viewerSamples.push(item)
- try{localStorage.setItem('timeline-browser-v2',JSON.stringify(viewerSamples.filter(x=>x.file.length===32)))}catch{}
+ viewerSamples.push(item)
+ saveBrowserIndex()
 }
 function resetRun({keepDisplay=false}={}){if(config)$('#liveMessage').hidden=true;
  if(liveLock)return
- clearInterval(timer);pauseRequested=false;running=false;paused=false;cursor=0;activeStep=0;activeStage=0;doneEvents=new Set();overrides={};liveCfg=null;latentKey=0;lastNoiseSeed=null;previewSpec=null
+ ++galleryRestoreRevision;gallerySelected=null
+ pauseRequested=false;running=false;paused=false;cursor=0;activeStep=0;activeStage=0;doneEvents=new Set();overrides={};liveCfg=null;latentKey=0;lastNoiseSeed=null;previewSpec=null
  ++paintRevision
  if(!keepDisplay){paintedPreviewBranch=null;paintedPreviewSpec=null}
+ if(config.randomNextSeed){config.seed='-1';delete config.randomNextSeed}
  clearPassNodes();delete config._live;delete config._reset;delete config._baseImage;delete config._pending;delete config.boundaryNewNodes
 }
 const RUN_KEY='forge-timeline-active-v1',RUN_LINKS='forge-timeline-run-links-v2'
@@ -2207,11 +2487,38 @@ function attachBranchRun(id){
  reportedCfg=j.cfg;pauseRequested=!!j.stop;liveLock=running=true;paused=false
  rememberRun(remoteId);saveRunLinks();draw();renderGallery()
 }
+const pendingAcks=new Set()
+let retentionDue=false,ackRetry=null,ackDelay=2000,acking=false
 function acknowledgeRun(id){
  seenMany.add(id)
+ if(seenMany.size>64)seenMany.delete(seenMany.values().next().value)
  if(many)scheduleMany(0)
- // The PC keeps unreviewed results pinned until the browser has recorded them.
- workflowRequest({action:'ack',id,protect:protectedRecords()}).then(()=>{if(!backgroundRuns.size&&!remoteId)reconcileGalleryRetention()}).catch(()=>{})
+ // The caller saves this outbox with the exact completed workspace.
+ pendingAcks.add(id)
+}
+async function finishSavedRuns(sequence,protect,ids){
+ if(acking)return
+ acking=true
+ clearTimeout(ackRetry)
+ try{
+  for(const id of ids){
+   if(sequence!==saveSequence)break
+   await workflowRequest({action:'ack',workspace:workspaceKey,id,protect})
+   pendingAcks.delete(id)
+   retentionDue=true
+  }
+  if(sequence===saveSequence&&retentionDue&&!pendingAcks.size){
+   retentionDue=false
+   await reconcileGalleryRetention(protect,sequence)
+  }
+  ackDelay=2000
+ }catch{
+  // A lost reply is safe to repeat. Never acknowledge an unsaved run.
+  ackDelay=Math.min(60000,ackDelay*2)
+ }finally{
+  acking=false
+  if((pendingAcks.size||retentionDue)&&!workspaceError)ackRetry=setTimeout(persistSaves,ackDelay)
+ }
 }
 function editorBindings(){
  return {config,stages,packages,raw,imported,cursor,activeStep,activeStage,overrides,liveCfg,latentKey,lastNoiseSeed,previewSpec,doneEvents,branchID,branchName,plan,rows,total,running,paused,liveLock,pauseRequested,remoteId,remoteAnchor,reportedCfg,gallerySelected}
@@ -2231,7 +2538,7 @@ function replayBackground(job,result){
   replayEntries(result.log)
   activeStep=result.step;reportedCfg=result.cfg;pauseRequested=result.stop
   if(!['queued','running'].includes(result.status)){
-   if(config._live&&!(previewSpec?.decoded&&previewSpec.record===config._live.id)&&result.log.length)captureRemote(cursor>=plan.length)
+   if(config._live&&!(previewSpec?.decoded&&previewSpec.record===config._live.id)&&(result.log.length||cursor>=plan.length))captureRemote(cursor>=plan.length)
    running=liveLock=false;paused=cursor<plan.length&&(cursor>0||!!config._live)
   }
   job.state=takeSnapshot();job.offset=result.revision??((job.offset||0)+result.log.length);job.ready=true
@@ -2253,21 +2560,31 @@ function replayEntries(log){
 async function pollBackground(token){
  for(const job of [...backgroundRuns.values()]){
   let result
-  try{result=await workflowRequest({action:'sync',id:job.id,since:job.offset||0,restore:!job.ready})}
+  try{result=await workflowRequest({action:'sync',workspace:workspaceKey,id:job.id,since:job.offset||0,restore:!job.ready})}
   catch(e){continue}
   if(token!==watchVersion||!backgroundRuns.has(job.id))return
   if(result.status==='missing'){
    backgroundRuns.delete(job.id);saveRunLinks();renderGallery();renderWorkspaceTabs();failLive(Error('A queued or background run is no longer available on the PC.'));continue
+  }
+  // An unchanged PC revision has no events to replay. Preserve the last
+  // snapshot and refresh only the transient progress for a running branch.
+  if(job.ready&&job.state&&['queued','running'].includes(result.status)&&
+     !result.log.length&&result.revision===job.offset){
+   const changed=job.status!==result.status
+   job.status=result.status;job.cfg=result.cfg;job.stop=result.stop
+   job.state.activeStep=result.step
+   if(changed){saveRunLinks();renderGallery();uiState({save:false})}
+   continue
   }
   try{replayBackground(job,result)}
   catch(e){job.ready=false;job.offset=0;failLive(e);continue}
   if(!['queued','running'].includes(result.status)){
    if(many?.current===job.id)many.status=result.status
    backgroundRuns.delete(job.id)
-   persistSaves();acknowledgeRun(job.id)
+   acknowledgeRun(job.id)
    if(result.error)failLive(Error(result.error))
   }
-  persistSaves();saveRunLinks();renderGallery();renderWorkspaceTabs();uiState()
+  persistSaves();saveRunLinks();renderGallery();uiState({save:false})
  }
 }
 
@@ -2293,7 +2610,10 @@ async function pauseLive(){
 // Compile pure node effects once. The PC only accepts a declarative job list.
 async function buildWorkflow(forceHires=false){
  const ops=[],base=takeSnapshot(),ctx={config:copyState(config),overrides:{...overrides},cfg:liveCfg}
- const counts=stages.map((_,si)=>plan.filter(e=>e.stage===si&&e.type==='step').length)
+ const counts=executedCounts()
+ if(plan.some(e=>e.invalidSigma))throw Error('Set sigma needs a positive value and a valid step count.')
+ const oversized=counts.findIndex(n=>n>MAX_PASS_STEPS)
+ if(oversized>=0)throw Error('Pass '+(oversized+1)+' exceeds 2500 sampling steps. Reduce steps or sigma resets.')
  base.workspace=workspaceKey
  base.protect=protectedRecords()
  base.segmented=!!uiSettings.segmented
@@ -2322,9 +2642,10 @@ async function buildWorkflow(forceHires=false){
   const alternating=/\[[^\]]*\|/.test(masterText(e.stage?'hrpositive':'positive')+masterText(e.stage?'hrnegative':'negative'))
   while(i<plan.length&&plan[i].type==='step'&&points.length<=300&&(!alternating||i===start))points.push(plan[i++].p)
   const route={points,total:counts[e.stage],autoSeed:reset?.autoSeed,reseed:reset?reset.beforeSeed:c._reseed,afterSeed:reset?c._reseed:undefined,strength:st.strength,reset:!!reset,mode:reset?.mode,seed:reset?.seed??Number(st.seed??c.seed),resize:c.img2imgResize}
+  if(e.sigmaAnchor)route.sigmaAnchor=e.sigmaAnchor
   for(let j=i;j<plan.length&&plan[j].stage===e.stage&&plan[j].type!=='step';j++){
    const next=plan[j]
-   if(next.type==='noise'&&next.target<next.p){
+   if(next.type==='noise'&&!next.direct&&next.target<next.p){
     route.nextReset={target:next.target,mode:next.node.mode}
     break
    }
@@ -2354,7 +2675,7 @@ async function buildWorkflow(forceHires=false){
   // Explicit pass and scheduled noise seeds stay fixed when the PC rolls another seed.
   const useBaseSeed=st.seed==null
   const seedMask=reset?.fromBase?(route.seed^(Number(c.seed)||123))>>>0:undefined
-  ops.push({type:'segment',useBaseSeed,seedMask,config:settingsAt(e,ctx),route,recipe:recipes[e.stage],hires:!hasParent&&!!e.stage,local:e.local-1,global:e.global-1})
+  ops.push({type:'segment',useBaseSeed,seedMask,noiseSource:reset?.noiseSource,config:settingsAt(e,ctx),route,recipe:recipes[e.stage],hires:!hasParent&&!!e.stage,local:e.local-1,global:e.global-1})
   hasParent=true;position=points.at(-1);delete c._reset;delete c._reseed
  }
  return {base,ops}
@@ -2412,7 +2733,7 @@ function applyRemoteEvent(entry){
  else if(previewBeforeEnabled(e)||effects.preview)captureRemote()
  cursor++;activeStep=e.global;activeStage=e.stage
  if(e.node)doneEvents.add(e.node.id)
- if(e.type==='noise'&&e.target<e.p)applyInjection(e)
+ if(e.type==='noise'&&(e.target<e.p||e.direct))applyInjection(e)
  if(e.type==='hires'){config._baseImage=config._live?.id;delete config._live}
  const ctx={config,overrides,cfg:liveCfg}
  applyEffects(e,ctx,effects);overrides=ctx.overrides;liveCfg=ctx.cfg
@@ -2430,12 +2751,15 @@ function applyRemoteEvent(entry){
   captureRemote(true,!!entry.decoded)
  }
 }
-function endRemote(){
- const completedId=remoteId
+function endRemote(acknowledge=true){
+ const completedId=acknowledge?remoteId:null
  ++watchVersion;clearTimeout(watchTimer);rememberRun(null)
  reportedCfg=null;remoteId=null;remoteReady=false;remoteSubmitting=false;remoteOffset=0;remoteAnchor=null;remoteStatus='running'
  liveLock=running=pauseRequested=false;paused=cursor<plan.length&&(cursor>0||!!config._live)
- draw();renderSaves();persistSaves();saveRunLinks();if(completedId)acknowledgeRun(completedId);if(backgroundRuns.size)scheduleRemotePoll()
+ draw();saveRunLinks()
+ if(completedId)acknowledgeRun(completedId)
+ persistSaves()
+ if(backgroundRuns.size)scheduleRemotePoll()
 }
 async function syncRemote(){
  if(remoteSubmitting||document.visibilityState==='hidden')return
@@ -2444,7 +2768,7 @@ async function syncRemote(){
  if(backgroundRuns.size){await pollBackground(token);if(token!==watchVersion)return;if(!remoteId){if(backgroundRuns.size)watchTimer=setTimeout(syncRemote,350);return}}
  let result
  try{
-  result=await workflowRequest({action:'sync',id:remoteId,since:remoteOffset,restore:!remoteReady,fresh:firstSync&&!savedTabId})
+  result=await workflowRequest({action:'sync',workspace:workspaceKey,id:remoteId,since:remoteOffset,restore:!remoteReady,fresh:firstSync&&!savedTabId})
  }catch(e){
   if(token!==watchVersion)return
   if(remoteId||firstSync){
@@ -2459,7 +2783,7 @@ async function syncRemote(){
  if(result.status==='missing'){
   if($('#liveMessage').textContent==='Reconnecting to Timeline… ×')$('#liveMessage').hidden=true
   if(remoteId){
-   activeStep=plan[cursor-1]?.global||0;endRemote()
+   activeStep=plan[cursor-1]?.global||0;endRemote(false)
    failLive(Error('The PC has no matching run. Check Forge memory before restarting.'))
    watchTimer=setTimeout(syncRemote,500)
   }
@@ -2480,6 +2804,7 @@ async function syncRemote(){
  try{
   registerSeed(seedKey(config.seed))
   replayEntries(result.log);remoteOffset+=result.log.length
+  const statusChanged=remoteStatus!==result.status
   remoteStatus=result.status
   activeStep=result.step;reportedCfg=result.cfg;pauseRequested=result.stop
   if(!['queued','running'].includes(result.status)){
@@ -2489,7 +2814,8 @@ async function syncRemote(){
    if(result.error)failLive(Error(result.error))
   }else{
    if(result.log.length){renderTimeline();renderSaves();persistSaves()}
-   refreshProgress();uiState();saveRunLinks();renderGallery()
+   refreshProgress();uiState({save:false})
+   if(statusChanged||result.log.length){saveRunLinks();renderGallery()}
    watchTimer=setTimeout(syncRemote,350)
   }
   if(previewSpec&&(before!==previewSpec||!running))await repaint(previewSpec.render,previewSpec)
@@ -2534,12 +2860,13 @@ async function stopMany(){
  }catch(e){failLive(e)}
 }
 const seenMany=new Set()
+let manyRetryDelay=500
 async function pollMany(){
- if(manyPolling||remoteSubmitting){scheduleMany();return}
  if(document.visibilityState==='hidden')return
+ if(manyPolling||remoteSubmitting){scheduleMany();return}
  manyPolling=true
  const version=manyVersion
- let pending=false
+ let pending=false,retry=false
  try{
   const state=await workflowRequest({action:'many',workspace:workspaceKey})
   if(version!==manyVersion)return
@@ -2555,7 +2882,7 @@ async function pollMany(){
   pending=true
   if(remoteId===next.batch||backgroundRuns.has(next.batch)||decodingNow)return
   if([remoteId,...backgroundRuns.keys()].some(id=>state.runs.some(r=>r.id===id)))return
-  const result=await workflowRequest({action:'sync',id:next.id,restore:true,since:0})
+  const result=await workflowRequest({action:'sync',workspace:workspaceKey,id:next.id,restore:true,since:0})
   if(version!==manyVersion||!result.base||remoteSubmitting||decodingNow||remoteId===next.id||backgroundRuns.has(next.id))return
   const base=result.base,key=seedKey(base.config.seed)
   if(seedCapacityFull(key))return
@@ -2578,10 +2905,16 @@ async function pollMany(){
    loadTabState(tab)
   }
   persistSaves();saveRunLinks();renderGallery();scheduleRemotePoll()
- }catch(e){pending=!e.rejected;if(e.rejected&&many)failLive(e)}
- finally{
+ }catch(e){
+  retry=true
+  pending=!e.rejected
+  if(e.rejected&&many)failLive(e)
+ }finally{
   manyPolling=false
-  if(many||pending)scheduleMany()
+  // A disconnected companion also fails the initial batch discovery.
+  // Back off even when the browser has no active batch yet.
+  manyRetryDelay=retry?Math.min(30000,manyRetryDelay*2):500
+  if(many||pending)scheduleMany(!pending&&many?.status==='paused'?Math.max(5000,manyRetryDelay):manyRetryDelay)
  }
 }
 async function startNew(count=0){
@@ -2596,6 +2929,19 @@ async function startNew(count=0){
   do{nextSeed=newGenerationSeed({})}while(used.has(nextSeed))
  }else nextSeed=newGenerationSeed(config)
  if(seedCapacityFull(seedKey(nextSeed)))return queueFull()
+ commitPromptField()
+ // Resolve prompt-defined Hiresfix settings for the new generation before
+ // clearing the current checkpoint. A completed pass is editable in New.
+ let freshStages=null
+ if(!sourceBranch&&hiresTags(masterText('positive')).length){
+  const currentStages=stages
+  try{
+   stages=copyState(stages)
+   applyHiresTags(masterText('positive'),{initial:true})
+   freshStages=stages
+  }catch(e){return failLive(e)}
+  finally{stages=currentStages}
+ }
  if(sourceBranch){
   if(!leaveEditor())return
   branchID=uid();branchName='Original';gallerySelected=null
@@ -2608,6 +2954,7 @@ async function startNew(count=0){
   }else archiveCurrent()
  }
  resetRun({keepDisplay:true})
+ if(freshStages){stages=freshStages;syncTagNodes()}
  config.generationId=uid()+uid()
  if(backgroundRuns.size)config.parallelGallery=true
  if(count)config.seedLocked=false
@@ -2626,8 +2973,7 @@ async function hiresNow(){
    if(stages.length>32)return failLive(Error('Maximum 32 Hiresfix passes per recipe.'))
    const draft=repeatedHiresDraft(),hs=stage('Hiresfix '+stages.length,draft.steps,draft.cfg,draft.strength,draft.scale)
    hs.upscaler=draft.upscaler
-   const width=Math.round(config._live.width*hs.scale/8)*8,height=Math.round(config._live.height*hs.scale/8)*8
-   if(width>2048||height>2048)return failLive(Error('Hiresfix exceeds 2048 pixels. Reduce the next pass upscale in Params.'))
+   for(const key of ['seed','sampler','scheduler'])if(draft[key]!=null)hs[key]=draft[key]
    stages.push(hs);delete config.nextHires
    recompileFuture();scheduleWorkspaceSave()
   }
@@ -2639,6 +2985,8 @@ async function hiresNow(){
 async function run(forceHires=false,sourceBranch=null,count=0){
  if(running)return pauseLive()
  if(liveLock)return
+ ++galleryRestoreRevision
+ commitPromptField()
  if(expiredSelection())return failLive(Error('This image is viewable only. Start a new generation or reset to replay.'))
  ++watchVersion;clearTimeout(watchTimer)
  $('#liveMessage').hidden=true
@@ -2649,6 +2997,7 @@ async function run(forceHires=false,sourceBranch=null,count=0){
   config.generationId??=uid()+uid()
  if(stages[0].img2img&&!config.img2imgImage&&!config._live&&activeStage===0)return failLive(Error('Choose an img2img source image first.'))
  if(String(config.seed).trim()==='-1'||!String(config.seed).trim())config.seed=String(crypto.getRandomValues(new Uint32Array(1))[0])
+ const rolledSeeds=rollPendingSeeds()
  compile()
  const slot=startingSlot({branchID,config})
  if(slot){
@@ -2660,7 +3009,7 @@ async function run(forceHires=false,sourceBranch=null,count=0){
  try{
   for(const key of ['positive','hrpositive']){
    const remaining=removeExtensionTags(maskPromptComments(masterText(key)))
-   if(/<(?:hr\d*)?seed:/i.test(remaining))throw Error('Use <seed:123:0.5> or <hrseed:123:10> with a seed from 0 to 4294967295.')
+   if(/<(?:hr\d*)?seed:/i.test(remaining))throw Error('Use <seed:123:0.5> or <hrseed:123:10> with −1 or a seed from 0 to 4294967295.')
   }
   const payload=await buildWorkflow(forceHires===true)
   const key=seedKey(config.seed)
@@ -2670,6 +3019,7 @@ async function run(forceHires=false,sourceBranch=null,count=0){
   remoteId=uid()+uid()+uid();remoteOffset=0;remoteReady=true;paused=false;remoteAnchor=gallerySelected;remoteStatus=backgroundRuns.size?'queued':'running'
   rememberRun(remoteId);saveRunLinks();persistSaves()
   if(count){
+   if(rolledSeeds.length)payload.base.rolledSeeds=rolledSeeds
    ++manyVersion;payload.many=count;payload.avoidSeeds=seedOrder.slice()
    many={id:remoteId,current:remoteId,generation:config.generationId,index:1,total:count}
    manyFollow=branchID
@@ -2718,7 +3068,7 @@ function reconnectTimeline(){
  }
  if(document.visibilityState!=='hidden'&&!remoteSubmitting&&!decodingNow)syncRemote().catch(failLive)
 }
-function gridKey(st){return [config.scheduler,config.sampler,st.steps].join('/')}
+function gridKey(st){return [passScheduler(st),passSampler(st),st.steps].join('/')}
 // The step number identifies a boundary after sampling, not an executable
 // node slot. Keep completed nodes at that boundary in their historical order;
 // new/remaining nodes must follow them, even if their default type sorts first.
@@ -2743,7 +3093,8 @@ function preserveBoundaryHistory(previous,oldCursor){
  }
  if(changed)compile()
 }
-function recompileFuture(newPromptId=null,syncTags=true){
+function recompileFuture(newPromptId=null,syncTags=true,keepBlankDraft=false){
+ ++galleryRestoreRevision
  if(syncTags)syncHiresTags()
  const completed=!!config._live&&config._live.sigma===0&&cursor>=plan.length
  const previous=plan,oldCursor=cursor,prev=previous[oldCursor-1]
@@ -2762,7 +3113,7 @@ function recompileFuture(newPromptId=null,syncTags=true){
   while(cursor<plan.length&&plan[cursor].node&&doneEvents.has(plan[cursor].node.id))cursor++
   paused=cursor<plan.length
  }
- renderTimeline();renderPackages();configUI();uiState();
+ renderTimeline();renderPackages(keepBlankDraft);configUI();uiState();
 }
 function dialog(html,{confirmation=false}={}){
  let body=$('#dialogBody');body.innerHTML=html;
@@ -2809,25 +3160,86 @@ function luminanceTagFromEditor(position,length,pass){
  return '<lumex:'+parts.join(':')+'>'
 }
 function nodeDialog(old,si=activeStage,at,anchor=null){if(running)return;const defaultPosition=!old&&at==null&&!anchor;if(defaultPosition){const current=stateAt();anchor={executed:current.local,scheduler:Math.round(current.p||0)};at=anchor.scheduler}let n=old?{...old}:{id:uid(),type:'pause',clock:anchor&&!defaultPosition?'executed':'scheduler',at:at??Math.max(0,Math.round(stateAt().p||0)),target:'0.2',recovery:'auto',mode:'matched',added:6,setting:'cfg',value:3};dialog('<div class="sectionhead"><h2>'+(old?'Edit node':'Add node')+'</h2><button id="cancel" class="ghost">Close</button></div><div class="fields"><label>Pass<select id="nPass">'+stages.map((s,i)=>'<option value="'+i+'" '+(i===si?'selected':'')+'>'+esc(s.label)+'</option>')+'</select></label><label>Type<select id="nType">'+['preview','pause','change','noise','luminance','checkpoint','render',...(!old?['control-add','control-remove']:[]),...plugins.keys()].map(t=>'<option value="'+t+'" '+(n.type===t?'selected':'')+'>'+esc(plugins.get(t)?.title||({'control-add':'Add ControlNet','control-remove':'Remove ControlNet',luminance:'Luminance / noise manipulation'}[t])||t)+'</option>')+'</select></label><label>Position basis<select id="nClock"><option value="scheduler">Scheduler position</option><option value="executed">Executed pass step</option></select></label><label>Position<input id="nAt" type="number" min="0" value="'+n.at+'"></label></div><div id="extra"></div><div id="nError" class="notice"></div><div class="actions">'+(old?'<button id="remove" class="danger">Delete</button>':'')+'<button id="save" class="primary">Save node</button></div>');$('#nClock').value=n.clock||'scheduler';
-let priorClock=$('#nClock').value;
+let priorClock=$('#nClock').value,nearestGrid=null;
 function changeClock(next){let field=$('#nAt');if(anchor&&Number(field.value)===anchor[priorClock])field.value=anchor[next];$('#nClock').value=next;priorClock=next}
 $('#nClock').onchange=()=>changeClock($('#nClock').value);
-function extra(){let type=$('#nType').value;const plug=plugins.get(type);$('#nClock').disabled=type==='noise'||type==='luminance'||!!plug||type.startsWith('control-');
+function extra(){nearestGrid=null;$('#nAt').oninput=null;let type=$('#nType').value;const plug=plugins.get(type);$('#nClock').disabled=type==='noise'||type==='luminance'||!!plug||type.startsWith('control-');
 $('#nAt').disabled=false;
 if(type==='luminance'){changeClock('executed');luminanceEditor(old?.type==='luminance'?old:null,Number($('#nAt').value),Number($('#nPass').value));return}
 if(plug){
  changeClock('scheduler')
- $('#extra').innerHTML='<label class="label">'+esc(plug.field||plug.title)+'</label><div class="row"><input id="nodeValue" style="flex:1" type="number" inputmode="numeric" value="'+esc(old?.type===type?old.value:plug.defaultValue??0)+'">'+(type==='seed'?'<button id="randomNodeSeed">Randomize</button>':'')+'</div>'
+ $('#extra').innerHTML='<label class="label">'+esc(plug.field||plug.title)+'</label><div class="row"><input id="nodeValue" style="flex:1;min-width:0" type="number" inputmode="numeric" value="'+esc(old?.type===type?old.value:plug.defaultValue??0)+'">'+(type==='seed'?'<button id="randomNodeSeed">Randomize</button>'+rollButton('rollNodeSeed'):'')+'</div>'
+ if(type==='seed')bindRoll('rollNodeSeed','nodeValue')
  if(type==='seed')$('#randomNodeSeed').onclick=()=>$('#nodeValue').value=crypto.getRandomValues(new Uint32Array(1))[0]
  return
-}if(type==='noise')changeClock('scheduler');$('#extra').innerHTML=type==='noise'?'<div class="fields" style="margin-top:12px"><label>Reset target<input id="nTarget" value="'+esc(n.target??'0.2')+'"></label><label>Noise mode<select id="nMode"><option>matched</option><option>exact</option><option>shared</option></select></label><label>Added steps<select id="nRecovery"><option value="auto">Original trajectory</option><option value="custom">Custom step count</option></select></label><label>Custom step count<input type="number" min="1" max="300" id="nAdded" value="'+(n.added||6)+'"></label><label class="wide">Noise injection seed (blank = automatic)<div class="row"><input style="flex:1" id="nSeed" inputmode="numeric" placeholder="Automatic" value="'+esc(n.noiseSeed??'')+'"><button id="randomNoiseSeed" type="button">Randomize</button></div></label></div><p class="info">Decimal target is a scheduler fraction. Integer is a position. abs0.8 is full-grid denoise strength (approximate here); 50% moves toward starting sigma.</p>':type==='checkpoint'?'<label class="label">Checkpoint name</label><input id="nCheckpointName" value="'+esc(n.name||'Checkpoint')+'"><p class="info">Automatically saves state when reached, without pausing.</p>':type==='change'?'<div class="fields" style="margin-top:12px"><label>Setting<select id="nSetting"><option value="cfg">CFG scale</option><option value="package">Prompt package</option></select></label><label id="changeValue">Value<input id="nValue" type="number" step=".1" value="'+esc(n.setting==='cfg'?n.value:3)+'"></label><label id="pkgSelect" class="wide hide">Package<select id="nPackage">'+packages.map(p=>'<option value="'+p.id+'">'+esc(p.name)+'</option>')+'</select></label></div>':'';if(type==='noise'){$('#nMode').value=n.mode||'matched';$('#nRecovery').value=n.recovery||'auto';let toggle=()=>$('#nAdded').disabled=$('#nRecovery').value==='auto';$('#nRecovery').onchange=toggle;$('#randomNoiseSeed').onclick=()=>{$('#nSeed').value=String(Math.floor(Math.random()*4294967296))};toggle()}if(type==='change'){let set=$('#nSetting');set.value=n.setting||'cfg';let toggle=()=>{let pkg=set.value==='package';$('#pkgSelect').classList.toggle('hide',!pkg);$('#changeValue').innerHTML=pkg?'State<select id="nValue"><option value="on">On</option><option value="off">Off</option></select>':'CFG scale<input id="nValue" type="number" step=".1" value="'+esc(n.setting==='cfg'?n.value:3)+'">';if(pkg){$('#nPackage').value=n.package||packages[0]?.id;$('#nValue').value=n.value==='off'?'off':'on'}};set.onchange=toggle;toggle()}}
-$('#nPass').onchange=()=>{if($('#nType').value==='luminance')extra()};$('#nType').onchange=()=>{if($('#nType').value.startsWith('control-')){$('#nClock').value='scheduler';if(anchor)$('#nAt').value=anchor.scheduler}extra()};extra();$('#save').onclick=()=>{let s=Number($('#nPass').value),st=stages[s],type=$('#nType').value,clock=$('#nClock').value,position=Number($('#nAt').value),err=$('#nError');let relative=anchor?.relative&&s===si&&position===anchor[clock]?anchor.relative:null;if(!Number.isInteger(position)||position<0||(clock==='scheduler'&&position>st.steps)){err.textContent='Enter a valid position in this pass.';return}if(paused||activeStep){let state=stateAt(),bound=clock==='executed'?state.local:state.p;if(s<activeStage||s===activeStage&&position<bound){err.textContent='Choose the current position or later. Restore an earlier checkpoint to edit the past.';return}}
+}if(type==='noise')changeClock('scheduler');$('#extra').innerHTML=type==='noise'?'<div class="fields" style="margin-top:12px"><label class="wide">Target type<select id="nTargetType"><option value="schedule">Scheduler target</option><option value="nearest">Nearest scheduler step by σ</option><option value="sigma">Set sigma</option></select></label><label id="nSigmaField">Target σ<input id="nSigma" type="text" inputmode="decimal" placeholder="e.g. 2.5" value="'+esc(directSigma(n.target)?n.target.slice(6):'')+'"></label><label id="nScheduleField">Reset target<input id="nTarget" value="'+esc(directSigma(n.target)?'0.2':n.target??'0.2')+'"></label><label id="nModeField">Noise mode<select id="nMode"><option>matched</option><option>exact</option><option>shared</option></select></label><label id="nRecoveryField">Added steps<select id="nRecovery"><option value="auto">Original trajectory</option><option value="custom">Custom step count</option></select></label><label id="nAddedField">Custom step count<input type="number" min="1" max="300" id="nAdded" value="'+(n.added||6)+'"></label><label class="wide">Noise injection seed (blank = automatic)<div class="row"><input style="flex:1;min-width:0" id="nSeed" inputmode="numeric" placeholder="Automatic" value="'+esc(n.noiseSeed??'')+'"><button id="randomNoiseSeed" type="button">Randomize</button>'+rollButton('rollNoiseSeed')+'</div></label></div><p class="info" id="nNearest" aria-live="polite" hidden></p><p id="nSigmaHelp" class="info">The remaining steps run from this σ to zero. Lower values keep the current latent. Higher values add noise. At the end of a pass, choose how many steps to add.</p><p id="nScheduleHelp" class="info">Decimal target is a scheduler fraction. Integer is a position. abs0.8 is full-grid denoise strength (approximate here); 50% moves toward starting sigma.</p>':type==='checkpoint'?'<label class="label">Checkpoint name</label><input id="nCheckpointName" value="'+esc(n.name||'Checkpoint')+'"><p class="info">Automatically saves state when reached, without pausing.</p>':type==='change'?'<div class="fields" style="margin-top:12px"><label>Setting<select id="nSetting"><option value="cfg">CFG scale</option><option value="package">Prompt package</option></select></label><label id="changeValue">Value<input id="nValue" type="number" step=".1" value="'+esc(n.setting==='cfg'?n.value:3)+'"></label><label id="pkgSelect" class="wide hide">Package<select id="nPackage">'+packages.map(p=>'<option value="'+p.id+'">'+esc(p.name)+'</option>')+'</select></label></div>':'';if(type==='noise'){$('#nMode').value=n.mode||'matched';$('#nRecovery').value=n.recovery||'auto';$('#nTargetType').value=directSigma(n.target)?'sigma':'schedule'
+ const picker=$('#nTargetType'),preview=$('#nNearest')
+ function showNearest(){
+  $('#nError').textContent=''
+  const st=stages[Number($('#nPass').value)],key=gridKey(st)
+  if(!nearestGrid||nearestGrid.key!==key||nearestGrid.stage!==st){
+   const entry=nearestGrid={key,stage:st,grid:hasSigmaGrid(st)?st.grid:null}
+   if(!entry.grid){
+    apiLive({action:'schedulerGrid',steps:st.steps,sampler_name:passSampler(st),scheduler:passScheduler(st)})
+     .then(({grid})=>{
+      if(!Array.isArray(grid)||grid.length!==st.steps+1||!grid.every(Number.isFinite))throw Error()
+      entry.grid=grid
+     }).catch(()=>{entry.estimated=true}).finally(()=>{
+      if(nearestGrid===entry&&picker.isConnected&&picker.value==='nearest')showNearest()
+     })
+   }
+  }
+  const entry=nearestGrid
+  entry.step=null
+  if(!entry.grid&&!entry.estimated){preview.textContent='Reading Forge schedule…';return}
+  const raw=$('#nSigma').value.trim().replace(',','.')
+  if(!validSigma(raw)&&!/^0+(?:\.0*)?$/.test(raw)){
+   preview.textContent='Enter a nonnegative σ to save the closest scheduler step.'
+   return
+  }
+  const pass={...st,grid:entry.grid,gridKey:key},step=nearestSigmaStep(pass,Number(raw))
+  entry.step=step
+  const delta=Number($('#nAt').value)-step
+  const added=$('#nRecovery').value==='custom'?Number($('#nAdded').value):delta
+  const effect=delta>0?'Adds '+added+' step'+(added===1?'':'s'):delta<0?'Jumps forward '+(-delta)+' in one step':'Same step · no change'
+  preview.textContent=(entry.estimated?'Estimated · Forge grid unavailable. ':'')+'Step '+step+' · σ '+Number(sigma(pass,step).toPrecision(6))+' · '+effect+'. Saves step '+step+'.'
+ }
+ const toggle=()=>{
+  const direct=picker.value==='sigma',nearest=picker.value==='nearest'
+  $('#nScheduleField').hidden=$('#nScheduleHelp').hidden=direct||nearest
+  $('#nModeField').hidden=$('#nRecoveryField').hidden=direct
+  $('#nSigmaField').hidden=!direct&&!nearest
+  $('#nSigmaHelp').hidden=!direct
+  preview.hidden=!nearest
+  $('#nAddedField').hidden=direct&&Number($('#nAt').value)!==stages[Number($('#nPass').value)]?.steps
+  $('#nAdded').disabled=!direct&&$('#nRecovery').value==='auto'
+  if(nearest)showNearest()
+ }
+ $('#nAt').oninput=$('#nAdded').oninput=$('#nSigma').oninput=toggle
+ $('#nTargetType').onchange=$('#nRecovery').onchange=toggle;bindRoll('rollNoiseSeed','nSeed');$('#randomNoiseSeed').onclick=()=>{$('#nSeed').value=String(Math.floor(Math.random()*4294967296))};toggle()}if(type==='change'){let set=$('#nSetting');set.value=n.setting||'cfg';let toggle=()=>{let pkg=set.value==='package';$('#pkgSelect').classList.toggle('hide',!pkg);$('#changeValue').innerHTML=pkg?'State<select id="nValue"><option value="on">On</option><option value="off">Off</option></select>':'CFG scale<input id="nValue" type="number" step=".1" value="'+esc(n.setting==='cfg'?n.value:3)+'">';if(pkg){$('#nPackage').value=n.package||packages[0]?.id;$('#nValue').value=n.value==='off'?'off':'on'}};set.onchange=toggle;toggle()}}
+$('#nPass').onchange=()=>{if($('#nType').value==='luminance')extra();else if($('#nType').value==='noise')$('#nTargetType').onchange()};$('#nType').onchange=()=>{if($('#nType').value.startsWith('control-')){$('#nClock').value='scheduler';if(anchor)$('#nAt').value=anchor.scheduler}extra()};extra();$('#save').onclick=()=>{let s=Number($('#nPass').value),st=stages[s],type=$('#nType').value,clock=$('#nClock').value,position=Number($('#nAt').value),err=$('#nError');let relative=anchor?.relative&&s===si&&position===anchor[clock]?anchor.relative:null;if(!Number.isInteger(position)||position<0||(clock==='scheduler'&&position>st.steps)){err.textContent='Enter a valid position in this pass.';return}if(paused||activeStep){let state=stateAt(),bound=clock==='executed'?state.local:state.p;if(s<activeStage||s===activeStage&&position<bound){err.textContent='Choose the current position or later. Restore an earlier checkpoint to edit the past.';return}}
 if(type==='control-add'||type==='control-remove'){
  if(clock!=='scheduler'){err.textContent='ControlNet nodes use scheduler positions.';return}
  try{setControlNode(st,type==='control-add'?'on':'off',position)}catch(error){err.textContent=error.message;return}
  $('#dialog').close();recompileFuture();scheduleWorkspaceSave();return
 }
-Object.assign(n,{type,clock,at:position});if(type==='noise'){n.target=$('#nTarget').value.trim();if(!/^(?:abs)?\d*\.?\d+%?$/i.test(n.target)){err.textContent='Invalid reset target.';return}n.mode=$('#nMode').value;n.recovery=$('#nRecovery').value;n.added=clamp(Number($('#nAdded').value),1,300);let seed=$('#nSeed').value.trim();if(seed!==''&&(!/^\d+$/.test(seed)||Number(seed)>4294967295)){err.textContent='Seed must be an integer from 0 to 4294967295, or blank.';return}n.noiseSeed=seed}if(type==='checkpoint'){n.name=$('#nCheckpointName').value.trim()||'Checkpoint'}if(type==='change'){n.setting=$('#nSetting').value;n.value=n.setting==='cfg'?Number($('#nValue').value):$('#nValue').value;n.package=$('#nPackage').value}let rollback=relative?copyState({config,stages,packages}):null;let prevTag=old?.tag,sourceKey=old?.tagKey||'positive',source=masterText(sourceKey);
+Object.assign(n,{type,clock,at:position});if(type==='noise'){
+ if($('#nTargetType').value==='sigma'){
+  const value=$('#nSigma').value.trim().replace(',','.'),count=Number($('#nAdded').value)
+  if(!validSigma(value)){err.textContent='Enter a positive starting sigma.';return}
+  const terminal=position===st.steps
+  if(terminal&&(!Number.isInteger(count)||count<1||count>300)){err.textContent='Choose 1–300 steps.';return}
+  Object.assign(n,{target:'sigma='+value,mode:'exact',recovery:terminal?'custom':'auto',added:terminal?count:0})
+ }else{
+ if($('#nTargetType').value==='nearest'){
+  $('#nTargetType').onchange()
+  if(nearestGrid.step==null){err.textContent=$('#nNearest').textContent;return}
+  if($('#nRecovery').value==='custom'&&(!$('#nAdded').value||!$('#nAdded').checkValidity())){
+   err.textContent='Choose 1–300 steps.';return
+  }
+  n.target=String(nearestGrid.step)
+ }else n.target=$('#nTarget').value.trim()
+ if(!/^(?:abs)?\d*\.?\d+%?$/i.test(n.target)){err.textContent='Invalid reset target.';return}n.mode=$('#nMode').value;n.recovery=$('#nRecovery').value;n.added=clamp(Number($('#nAdded').value),1,300)}let seed=$('#nSeed').value.trim();if(seed!==''&&!validSeedOption(seed)){err.textContent='Enter −1, a seed from 0 to 4294967295, or leave blank.';return}n.noiseSeed=seed}if(type==='checkpoint'){n.name=$('#nCheckpointName').value.trim()||'Checkpoint'}if(type==='change'){n.setting=$('#nSetting').value;n.value=n.setting==='cfg'?Number($('#nValue').value):$('#nValue').value;n.package=$('#nPackage').value}let rollback=relative?copyState({config,stages,packages}):null;let prevTag=old?.tag,sourceKey=old?.tagKey||'positive',source=masterText(sourceKey);
 if(type==='luminance'){
  if($('#nLumApplication').value==='initial'&&(s!==0||st.img2img||position!==0)){err.textContent='Initial luminance requires step zero of a fresh txt2img pass.';return}
  const length=plan.filter(e=>e.type==='step'&&e.stage===s).length
@@ -2852,24 +3264,48 @@ else if(plugins.has(type)){
  if(!match||dest!==sourceKey)config.master[dest]=(masterText(dest)+' '+tag).trim()
  Object.assign(n,{value,tag,tagKey:dest})
 }
-else if(type==='noise'){let oldTag=prevTag,oldMatch=oldTag?locateTag(source,old):null;let trigger=oldMatch&&old.at===position?oldMatch.trigger:String(position);let tag=resetTag(n,s,trigger);let destKey=s===0?'positive':sourceKey;n.tag=tag;n.tagKey=destKey;if(destKey!==sourceKey){if(oldMatch)config.master[sourceKey]=source.slice(0,oldMatch.start)+source.slice(oldMatch.end);let dst=masterText(destKey);config.master[destKey]=dst+(dst?' ':'')+tag}else config.master[sourceKey]=oldMatch?source.slice(0,oldMatch.start)+tag+source.slice(oldMatch.end):source+(source?' ':'')+tag}
+else if(type==='noise'){
+ if($('#nTargetType').value==='nearest'&&nearestGrid.grid){
+  st.grid=nearestGrid.grid;st.gridKey=nearestGrid.key
+ }
+ let oldTag=prevTag,oldMatch=oldTag?locateTag(source,old):null;let trigger=oldMatch&&old.at===position?oldMatch.trigger:String(position);let tag=resetTag(n,s,trigger);let destKey=s===0?'positive':sourceKey;n.tag=tag;n.tagKey=destKey;if(destKey!==sourceKey){if(oldMatch)config.master[sourceKey]=source.slice(0,oldMatch.start)+source.slice(oldMatch.end);let dst=masterText(destKey);config.master[destKey]=dst+(dst?' ':'')+tag}else config.master[sourceKey]=oldMatch?source.slice(0,oldMatch.start)+tag+source.slice(oldMatch.end):source+(source?' ':'')+tag}
 else if(prevTag){let m=locateTag(source,old);if(m)config.master[sourceKey]=source.slice(0,m.start)+source.slice(m.end);delete n.tag;delete n.tagKey;}
 for(let stage of stages)stage.nodes=stage.nodes.filter(x=>x.id!==n.id);st.nodes.push(n);rebuildPackages();syncTagNodes();
 if(relative){let previousPlan=plan,previousRows=rows,previousTotal=total;compile();preserveBoundaryHistory(previousPlan,cursor);if(!placeTimelineInsertion(n.id,relative)){
  ({config,stages,packages}=rollback);compile();err.textContent='This node cannot be placed on that side of the selected event with the current sigma resets. Choose another position or type.';return;
  }plan=previousPlan;rows=previousRows;total=previousTotal;}
 $('#dialog').close();recompileFuture();scheduleWorkspaceSave()};if(old)$('#remove').onclick=()=>{stages[si].nodes=stages[si].nodes.filter(x=>x.id!==n.id);if(old.tag){let key=old.tagKey||'positive',source=masterText(key),m=locateTag(source,old);if(m)config.master[key]=source.slice(0,m.start)+source.slice(m.end);rebuildPackages();syncTagNodes()}$('#dialog').close();recompileFuture()}}
-function hiresDialog(i=-1){if(running)return;let st=i>=0?stages[i]:stage('Hiresfix',24,5,.25,1.5);dialog('<div class="sectionhead"><h2>Hiresfix node</h2><button id="cancel">Close</button></div><div class="fields"><label>Upscale<input id="hScale" type="number" step=".1" min="1" value="'+st.scale+'"></label><label>Denoising strength<input id="hStrength" type="number" step=".05" min="0.01" max="1" value="'+st.strength+'"></label><label>Steps<input id="hSteps" type="number" min="1" value="'+st.steps+'"></label><label>CFG<input id="hCfg" type="number" step=".1" value="'+st.cfg+'"></label><label class="wide">Upscaler<select id="hUp">'+upscalerOptions(st.upscaler)+'</select></label></div><p class="info">Starts a new pass at the end of the preceding pass. Add any node type to its timeline.</p><div class="actions">'+(i>0&&i>activeStage?'<button id="remove" class="danger">Delete pass</button>':'')+'<button id="save" class="primary">Save pass</button></div>');$('#save').onclick=()=>{st.scale=clamp(number($('#hScale').value,1.5),1,8);st.strength=clamp(number($('#hStrength').value,.25),.01,1);st.steps=clamp(Math.round(number($('#hSteps').value,24)),1,300);st.cfg=number($('#hCfg').value,5);st.upscaler=$('#hUp').value;st.nodes.forEach(n=>n.at=clamp(n.at,0,st.steps));if(i<0)stages.push(st);syncTagNodes();$('#dialog').close();recompileFuture()};if($('#remove'))$('#remove').onclick=()=>{if(i===1&&stages.length===2){$('#dialog').close();setHiresEnabled(false)}else{stages.splice(i,1);$('#dialog').close();recompileFuture()}}}
+function hiresDialog(i=-1){if(running)return;let st=i>=0?stages[i]:stage('Hiresfix',24,5,.25,1.5);const passLocked=i>0&&i<=activeStage
+ dialog('<div class="sectionhead"><h2>Hiresfix node</h2><button id="cancel">Close</button></div><div class="fields"><label>Upscale<input id="hScale" type="number" step=".1" min="1" value="'+st.scale+'"></label><label>Denoising strength<input id="hStrength" type="number" step=".05" min="0.01" max="1" value="'+st.strength+'"></label><label>Steps<input id="hSteps" type="number" min="1" value="'+st.steps+'"></label><label>CFG<input id="hCfg" type="number" step=".1" value="'+st.cfg+'"></label><label class="wide">Upscaler<select id="hUp">'+upscalerOptions(st.upscaler)+'</select></label>'+hiresOverrideFields(st,passLocked,'h','rollHiresSeed')+'</div><p class="info">Starts a new pass at the end of the preceding pass. Add any node type to its timeline.</p><div class="actions">'+(i>0&&i>activeStage?'<button id="remove" class="danger">Delete pass</button>':'')+'<button id="save" class="primary">Save pass</button></div>')
+ bindRoll('rollHiresSeed','hSeed')
+ $('#save').onclick=()=>{
+  if(!passLocked){
+   const field=$('#hSeed'),seed=field.value.trim()
+   if(seed!==''&&!validSeedOption(seed)){
+    const error=$('#hSeedError')
+    error.hidden=false
+    error.textContent='Enter −1, a seed from 0 to 4294967295, or leave blank to inherit the base seed.'
+    field.setAttribute('aria-invalid','true')
+    field.focus()
+    return
+   }
+   if(seed==='')delete st.seed
+   else st.seed=Number(seed)
+   for(const [key,id] of [['sampler','#hSampler'],['scheduler','#hScheduler']]){
+    const value=$(id).value
+    if(value)st[key]=value
+    else delete st[key]
+   }
+  }
+  st.scale=clamp(number($('#hScale').value,1.5),1,8);st.strength=clamp(number($('#hStrength').value,.25),.01,1);st.steps=clamp(Math.round(number($('#hSteps').value,24)),1,300);st.cfg=number($('#hCfg').value,5);st.upscaler=$('#hUp').value;st.nodes.forEach(n=>n.at=clamp(n.at,0,st.steps));if(i<0)stages.push(st);syncTagNodes();$('#dialog').close();recompileFuture();scheduleWorkspaceSave()
+ }
+ if($('#remove'))$('#remove').onclick=()=>{if(i===1&&stages.length===2){$('#dialog').close();setHiresEnabled(false)}else{stages.splice(i,1);$('#dialog').close();recompileFuture()}}}
 function nextPromptPosition(){
  if(running)return null;
  let next=plan.slice(cursor).find(e=>e.type==='step');if(!next)return null;
  let current=stateAt(),stageIndex=next.stage,st=stages[stageIndex];
  let local=current.stage===stageIndex?(current.local||0):0;
  return {stageIndex,st,local,key:(stageIndex?'hr':'')+(isNegativeKey(currentMasterKey())?'negative':'positive')};
-}
-function promptPassLength(key){
- let si=isHiresKey(key)?1:0,st=stages[si]||(si?hiresDraft():stages[0]);
- return {st,n:plan.filter(e=>e.type==='step'&&e.stage===si).length||st.steps};
 }
 function pkgDialog(id=null){
  if(running)return;
@@ -2880,8 +3316,8 @@ function pkgDialog(id=null){
  let unavailable=fresh&&startToken==null;
  let p=fresh?{key:sourceKey,mode:'on',when:Number(startToken??String(next.stageIndex+1)+'.0'),whenToken:startToken??String(next.stageIndex+1)+'.0',body:'',text:'',enabled:true}:sourcePromptPackage(item);
  let original=promptInterval(p),draft={...p},q={...original},isSwitch=p.mode==='switch',initialName=fresh?'':p.name,body=p.body||'';
- let passRows=isHiresKey(sourceKey)?[1]:[0,1];
- dialog('<div class="sectionhead"><h2>'+(fresh?'New prompt':'Scheduled prompt')+'</h2></div><label class="label">Name</label><input id="pName" value="'+esc(initialName)+'" placeholder="Automatic name"><label class="label">'+esc(masterLabel(key))+' prompt</label><textarea id="pText" placeholder="Prompt content">'+esc(body)+'</textarea>'+(isSwitch?'<label class="label">Before switch</label><textarea id="pBefore">'+esc(p.before||'')+'</textarea>':'')+'<div class="prompt-edit-timing" id="pRows"></div><p class="prompt-edit-note" id="pTimingNote"></p><p class="notice" id="pError"></p><div class="actions prompt-editor-actions">'+(fresh?'':'<button id="remove" class="danger">Delete</button>')+'<button id="cancel">Close</button><button id="save" class="primary">Save</button></div>');
+ const polarity=fresh?'<label class="import-source-option"><input type="checkbox" id="pNegative">Negative</label>':'';
+ dialog('<div class="sectionhead"><h2>'+(fresh?'New prompt':'Scheduled prompt')+'</h2>'+polarity+'</div><label class="label">Name</label><input id="pName" value="'+esc(initialName)+'" placeholder="Automatic name"><label class="label" id="pTextLabel" for="pText">'+esc(masterLabel(key))+' prompt</label><textarea id="pText" placeholder="Prompt content">'+esc(body)+'</textarea>'+(isSwitch?'<label class="label">Before switch</label><textarea id="pBefore">'+esc(p.before||'')+'</textarea>':'')+'<div class="prompt-edit-timing" id="pRows"></div><p class="prompt-edit-note" id="pTimingNote"></p><p class="notice" id="pError"></p><div class="actions prompt-editor-actions">'+(fresh?'':'<button id="remove" class="danger">Delete</button>')+'<button id="cancel">Close</button><button id="save" class="primary">Save</button></div>');
  let name=$('#pName'),text=$('#pText');
  function draftPackage(){
   let mode=isSwitch?'switch':q.a===0&&q.b<2?'off':q.b>=2?'on':'window';
@@ -2890,6 +3326,7 @@ function pkgDialog(id=null){
  }
  function syncRows(){
   draft=draftPackage();
+  const passRows=isHiresKey(sourceKey)?[1]:[0,1];
   $('#pRows').innerHTML=passRows.map(si=>{
    let locked=si===1&&hrRangeLocked(draft),past=fresh&&si<next.stageIndex;
    return timingRow(draft,si,si?'Hiresfix':'Base pass',unavailable||locked||past,false,{bounds:locked?{start:0,end:0,switch:isSwitch}:undefined});
@@ -2905,6 +3342,18 @@ function pkgDialog(id=null){
   if(fresh&&q.a===original.a)first=next.local;
   $('#pTimingNote').textContent=unavailable?'Forge cannot encode a new exact prompt boundary at this paused step with its original conditioning schedule.':fresh?'Add at '+(pass?'hiresfix':'base')+' step '+(Number.isFinite(first)?first:'after this pass')+' · ranges use original pass lengths': '';
   $('#save').disabled=!!unavailable;
+ }
+ if(fresh){
+  const negative=$('#pNegative')
+  negative.checked=isNegativeKey(key)
+  negative.onchange=()=>{
+   key=(next.stageIndex?'hr':'')+(negative.checked?'negative':'positive')
+   sourceKey=isHiresKey(key)&&config.master[key]==null?key.slice(2):key
+   p.key=sourceKey
+   $('#pTextLabel').textContent=masterLabel(key)+' prompt'
+   $('#pError').textContent=''
+   syncRows()
+  }
  }
  syncRows();
  $('#save').onclick=()=>{
@@ -3166,10 +3615,14 @@ function detectPromptKeyboard(baseline,{width,height,visualHeight,scale=1,focuse
  const threshold=Math.max(120,Math.min(180,baseline.height*.18))
  return !!(focused&&touch&&baseline.height-visible>=threshold)
 }
-function updateViewport(){
- const v=window.visualViewport,root=document.documentElement
+function promptKeyboardVisible(){
+ const v=window.visualViewport
  const focused=document.activeElement===$('#masterPrompt')&&appView==='generate'&&!$('#promptDeck').hidden&&!activePopout
- const editing=detectPromptKeyboard(promptViewportBaseline,{width:innerWidth,height:innerHeight,visualHeight:v?.height,scale:v?.scale,focused,touch:matchMedia('(pointer: coarse)').matches})
+ return detectPromptKeyboard(promptViewportBaseline,{width:innerWidth,height:innerHeight,visualHeight:v?.height,scale:v?.scale,focused,touch:matchMedia('(pointer: coarse)').matches})
+}
+let promptLayoutPending=false
+function updateViewport(){
+ const v=window.visualViewport,root=document.documentElement,editing=promptKeyboardVisible()
  document.body.classList.toggle('prompt-editing',editing)
  // A zoomed visual viewport is smaller in CSS pixels even without a
  // keyboard. Keep the editor in layout coordinates at that scale, so it
@@ -3178,13 +3631,17 @@ function updateViewport(){
  const height=measure?v.height:editing&&v?.height>0?Math.min(innerHeight,v.height*scale):innerHeight
  for(const [key,n] of Object.entries({h:height,top:measure?v.offsetTop:0,w:editing&&measure?v.width:innerWidth,left:editing&&measure?v.offsetLeft:0}))
   root.style.setProperty('--viewport-'+key,Math.max(0,n)+'px')
+ if(promptLayoutPending)return
+ promptLayoutPending=true
  requestAnimationFrame(()=>{
+  promptLayoutPending=false
   if($('#promptDeck').hidden)return
   const field=$('#masterPrompt'),deck=$('#promptDeck'),editor=$('#editorScroll')
   const shellStyle=getComputedStyle($('.shell')),editorStyle=getComputedStyle(editor)
   const padding=style=>(parseFloat(style.paddingTop)||0)+(parseFloat(style.paddingBottom)||0)
   const room=editor.clientHeight/(prefs.scale/100)-deck.offsetHeight+field.offsetHeight-padding(shellStyle)-padding(editorStyle)-1
-  field.style.height=Math.max(100,room)+'px'
+  const target=Math.max(100,room)+'px'
+  if(field.style.height!==target)field.style.height=target
  })
 }
 function setPromptButtonsCollapsed(collapsed,save=true){
@@ -3203,7 +3660,7 @@ $('#promptGroupsToggle').onclick=()=>setPromptButtonsCollapsed(!$('#promptGroups
 setPromptButtonsCollapsed(!!uiSettings.promptButtonsCollapsed,false)
 // iOS can deliver the focus event before its keyboard/viewport animation,
 // or fail to send a resize notification on dismissal. Recheck briefly after
-// genuine prompt interactions without forcing blur/refocus or moving the caret.
+// genuine prompt interactions. Timers only measure the viewport.
 let promptViewportTimers=[]
 function recheckPromptViewport(){
  updateViewport()
@@ -3212,8 +3669,87 @@ function recheckPromptViewport(){
 }
 $('#keyboardDone').onpointerdown=e=>e.preventDefault()
 $('#keyboardDone').onclick=()=>{$('#masterPrompt').blur();recheckPromptViewport()}
-$('#masterPrompt').addEventListener('focus',recheckPromptViewport)
-$('#masterPrompt').addEventListener('pointerup',recheckPromptViewport)
+// Safari may leave a dismissed textarea focused. Retry within the tap
+// itself, never from a timer or resize. Leave native caret placement enabled.
+let retryingPromptFocus=false
+function retryPromptFocus(field){
+  const caret=field.selectionStart,top=field.scrollTop,left=field.scrollLeft
+  retryingPromptFocus=true
+  try{
+   field.blur()
+   field.focus({preventScroll:true})
+   field.setSelectionRange(caret,caret)
+   field.scrollTop=top;field.scrollLeft=left
+  }finally{retryingPromptFocus=false}
+}
+function editablePrompt(field){
+ return !running&&!liveLock&&!field.readOnly&&!field.disabled&&!activePopout&&
+  appView==='generate'&&!$('#promptDeck').hidden
+}
+function bindPromptKeyboard(field){
+ let tap=null,focusedAt=-Infinity,composing=false,hadContact=false
+ function clearContact(){
+  tap=null;hadContact=false;composing=false;focusedAt=-Infinity
+ }
+ field.addEventListener('focus',()=>{focusedAt=performance.now();recheckPromptViewport()})
+ field.addEventListener('blur',clearContact)
+ field.addEventListener('compositionstart',()=>{composing=true;tap=null})
+ field.addEventListener('compositionend',()=>{composing=false})
+ function beginTap(point){
+  tap=null;hadContact=true
+  if(!point||composing||!editablePrompt(field))return
+  const time=performance.now()
+  tap={time,x:point.clientX,y:point.clientY,retry:document.activeElement===field&&time-focusedAt>650&&!promptKeyboardVisible()}
+ }
+ function moveTap(point){
+  if(tap&&(!point||Math.hypot(point.clientX-tap.x,point.clientY-tap.y)>10))tap=null
+ }
+ field.addEventListener('pointerdown',e=>beginTap(e.pointerType==='touch'&&e.isPrimary&&e.button===0?e:null))
+ field.addEventListener('pointermove',moveTap)
+ // Some mobile taps arrive as touch events without a pointerdown or click.
+ field.addEventListener('touchstart',e=>{
+  if(!tap||e.touches.length!==1)beginTap(e.touches.length===1?e.touches[0]:null)
+ },{passive:true})
+ field.addEventListener('touchmove',e=>moveTap(e.touches.length===1?e.touches[0]:null),{passive:true})
+ field.addEventListener('pointercancel',()=>{tap=null})
+ field.addEventListener('touchcancel',()=>{tap=null})
+ function focusForTap(start){
+  if(composing||!editablePrompt(field)||performance.now()-start.time>500)return
+  if(document.activeElement!==field){field.focus({preventScroll:true});return}
+  if(!start.retry||focusedAt>start.time||promptKeyboardVisible()||field.selectionStart!==field.selectionEnd)return
+  retryPromptFocus(field)
+ }
+ // A viewport or pane resize can leave a touch without a subsequent click.
+ // Focus while the touch is still a user gesture, before measuring the editor.
+ field.addEventListener('touchend',e=>{
+  const start=tap
+  tap=null
+  if(!start||!e.isTrusted||e.defaultPrevented||e.touches.length||e.changedTouches.length!==1)return
+  const end=e.changedTouches[0]
+  if(Math.hypot(end.clientX-start.x,end.clientY-start.y)>10)return
+  hadContact=false
+  focusForTap(start)
+  recheckPromptViewport()
+ },{passive:true})
+ field.addEventListener('click',e=>{
+  const start=tap,ignored=hadContact&&!tap
+  tap=null;hadContact=false
+  if(ignored||e.defaultPrevented||e.detail>1)return
+  if(start)focusForTap(start)
+  else{
+   // Click-only touch events are possible in every prompt mode.
+   if(!e.isTrusted||!(e.pointerType==='touch'||(!e.pointerType&&matchMedia('(pointer: coarse)').matches)))return
+   const time=performance.now()
+   focusForTap({time,retry:time-focusedAt>650})
+  }
+  recheckPromptViewport()
+ })
+ return function releasePromptFocus(){
+  clearContact()
+  if(document.activeElement===field)field.blur()
+ }
+}
+const releasePromptFocus=bindPromptKeyboard($('#masterPrompt'))
 $('#masterPrompt').addEventListener('blur',()=>queueMicrotask(recheckPromptViewport))
 window.addEventListener('pageshow',recheckPromptViewport)
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)recheckPromptViewport()})
@@ -3304,10 +3840,6 @@ function createCheckpoint(){
 function updateDockControls(){
  updateNewCheckpoint()
  $('#galleryContext3').disabled=!nextPromptPosition()
-}
-function newBlankTab(){if(!leaveEditor())return;branchID=uid();branchName=nextTabName('New');
- importMeta(blankMetadata);
- repaint();syncActiveTab();persistSaves();renderWorkspaceTabs();renderSaves();
 }
 function closeDockMenu(restoreFocus=false){
  let menu=$('#dockMenu'),anchor=dockMenuAnchor,wasFocused=menu.contains(document.activeElement);menu.hidden=true;
@@ -3513,17 +4045,17 @@ async function restoreGalleryImage(id,{keepViewer=false,transient=null}={}){
   return true
  }catch(e){failLive(e);return false}
 }
-async function reconcileGalleryRetention(){
+async function reconcileGalleryRetention(protect,sequence){
  if(many||manyCatchingUp||liveLock||running||decodingNow)return
  try{
   const state=await apiLive()
-  if(state.retention&&!many&&!manyCatchingUp&&!liveLock&&!running&&!decodingNow&&!backgroundRuns.size)await apiLive({action:'retain',workspace:workspaceKey,ids:protectedRecords()})
+  if(sequence===saveSequence&&state.retention&&!many&&!manyCatchingUp&&!liveLock&&!running&&!decodingNow&&!backgroundRuns.size)await apiLive({action:'retain',workspace:workspaceKey,ids:protect})
  }catch{} // A concurrent run will reconcile references at its start.
 }
 function removeGalleryImage(id){
  if(liveLock||running||decodingNow)return
  gallery=gallery.filter(g=>g.id!==id);if(gallerySelected===id)gallerySelected=null
- storeGallery();renderGallery();browserCloseDetail();reconcileGalleryRetention()
+ retentionDue=true;storeGallery();renderGallery();browserCloseDetail()
 }
 // The displayed image can belong to the previous seed until New produces pixels.
 // Keep it separate from the workflow snapshot and never restore it into the new run.
@@ -3891,9 +4423,9 @@ function renderGallery(){
  const items=seedGallery(),root=$('#galleryList'),latest=items[0]?.id??null,scroll=root.scrollLeft,atEnd=root.scrollWidth-root.clientWidth-scroll<8
  const html=items.length?items.slice().reverse().map(g=>{
   const thumb=g.pending?g.thumbnail:null
-  const src=thumb?imagePath(thumb.record,false,thumb.format):g.src
-  const job=galleryRun(g),status=job?.status==='queued'?'Queued':job?'Generating':'',title=(thumb?'Live preview · ':g.pending?'Starting settings · ':galleryRestorable(g)?'Restore ':'View ')+(g.name||g.branch)+' · step '+(thumb?.step??g.spec.step)+(status?' · '+status:'')+(g.unread?' · Unread':'')
-  return '<button class="gallery-thumb '+(g.pending?'pending ':'')+(g.id===gallerySelected?'selected ':'')+(g.unread?'unread ':'')+(job?'job-active':'')+'" data-gallery="'+esc(g.id)+'" title="'+esc(title)+'" aria-pressed="'+String(g.id===gallerySelected)+'" aria-label="'+esc(title)+'" aria-haspopup="menu" aria-expanded="false">'+(src?'<img src="'+esc(src)+'" alt="">':'')+(g.checkpointId?'<span class="gallery-cp-mark" aria-hidden="true">◆</span>':'')+(job?'<span class="gallery-job-mark '+(job.status==='queued'?'queued':'')+'" aria-hidden="true">'+(job.status==='queued'?'◷':'↻')+'</span>':'')+'</button>'
+  const src=g.imageMissing?null:thumb?imagePath(thumb.record,false,thumb.format):g.src
+  const job=galleryRun(g),status=job?.status==='queued'?'Queued':job?'Generating':'',title=(g.imageMissing?'Image unavailable · ':thumb?'Live preview · ':g.pending?'Starting settings · ':galleryRestorable(g)?'Restore ':'View ')+(g.name||g.branch)+' · step '+(thumb?.step??g.spec.step)+(status?' · '+status:'')+(g.unread?' · Unread':'')
+  return '<button class="gallery-thumb '+(g.pending?'pending ':'')+(g.id===gallerySelected?'selected ':'')+(g.unread?'unread ':'')+(job?'job-active':'')+'" data-gallery="'+esc(g.id)+'" title="'+esc(title)+'" aria-pressed="'+String(g.id===gallerySelected)+'" aria-label="'+esc(title)+'" aria-haspopup="menu" aria-expanded="false">'+(src?'<img src="'+esc(src)+'" alt="">':g.imageMissing?'Missing':'')+(g.checkpointId?'<span class="gallery-cp-mark" aria-hidden="true">◆</span>':'')+(job?'<span class="gallery-job-mark '+(job.status==='queued'?'queued':'')+'" aria-hidden="true">'+(job.status==='queued'?'◷':'↻')+'</span>':'')+'</button>'
  }).join(''):'<span class="gallery-empty">No checkpoints or renders yet</span>'
  if(html!==renderedGallery){
   renderedGallery=html;root.innerHTML=html
@@ -4017,27 +4549,72 @@ function setupRemoteScroll(){
  update();
 }
 function setupDockCollapse(){
- let handle=$('#dockCollapseHandle'),dock=$('.generation-dock'),inner=$('#dockInner'),drag=null,ignoreClick=false;
- registerHoldControl(handle);
- function setCollapsed(value){
-  closeDockMenu();dock.classList.toggle('dock-collapsed',value);inner.inert=value;
-  handle.setAttribute('aria-expanded',String(!value));handle.setAttribute('aria-label',value?'Show generation controls':'Hide generation controls');
-  handle.title=value?'Swipe up to show controls':'Swipe down to hide controls';
+ const dock=$('.generation-dock'),inner=$('#dockInner'),gallery=$('#galleryList')
+ const up=$('#dockExpand'),down=$('#dockReduce')
+ let size=0,galleryPosition=1
+ function step(delta){
+  const next=size+delta
+  if(next < -1 || next > 1)return
+  size=next
+  const collapsed=size===-1,expanded=size===1
+  const range=gallery.scrollWidth-gallery.clientWidth
+  if(range>0)galleryPosition=range-gallery.scrollLeft<8?1:gallery.scrollLeft/range
+  closeDockMenu()
+  dock.classList.toggle('dock-collapsed',collapsed)
+  dock.classList.toggle('dock-expanded',expanded)
+  inner.inert=collapsed
+  up.disabled=expanded
+  down.disabled=collapsed
+  up.title=collapsed?'Show lower pane':'Expand lower pane'
+  down.title=expanded?'Restore lower pane':'Collapse lower pane'
+  up.setAttribute('aria-label',up.title)
+  down.setAttribute('aria-label',down.title)
+  if(!collapsed)gallery.scrollLeft=galleryPosition*Math.max(0,gallery.scrollWidth-gallery.clientWidth)
+  dock.scrollTop=0
+  updateViewport()
  }
- handle.addEventListener('pointerdown',e=>{if(e.button!==0||!e.isPrimary)return;ignoreClick=false;drag={id:e.pointerId,y:e.clientY};handle.setPointerCapture(e.pointerId)});
- handle.addEventListener('pointerup',e=>{if(!drag||e.pointerId!==drag.id)return;let dy=e.clientY-drag.y;drag=null;if(handle.hasPointerCapture(e.pointerId))handle.releasePointerCapture(e.pointerId);if(Math.abs(dy)>=14){ignoreClick=true;setCollapsed(dy>0)}});
- handle.addEventListener('pointercancel',()=>{drag=null;ignoreClick=false});
- handle.addEventListener('lostpointercapture',()=>{drag=null});
- handle.addEventListener('click',()=>{if(ignoreClick){ignoreClick=false;return}setCollapsed(!dock.classList.contains('dock-collapsed'))});
- handle.addEventListener('keydown',e=>{if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();setCollapsed(e.key==='ArrowDown')}});
+ up.onclick=()=>step(1)
+ down.onclick=()=>step(-1)
+ for(const button of [up,down]){
+  button.addEventListener('keydown',event=>{
+   if(event.key!=='ArrowUp'&&event.key!=='ArrowDown')return
+   event.preventDefault()
+   step(event.key==='ArrowUp'?1:-1)
+   if(button.disabled)(button===up?down:up).focus()
+  })
+ }
 }
 setupDockCollapse();
 setupRemoteScroll();
 
 $('#masterPrompt').addEventListener('scroll',updatePromptLabel);
-$('#masterPrompt').addEventListener('input',()=>{if(running)return;let key=currentMasterKey();config.master[key]=$('#masterPrompt').value;rebuildPackages();syncTagNodes();recompileFuture(null,false);scheduleWorkspaceSave()});
-$('#masterPrompt').addEventListener('blur',()=>{let key=currentMasterKey();if(key==='positive'){try{applyHiresTags(config.master.positive);rebuildPackages();syncTagNodes();recompileFuture()}catch(e){failLive(e)}return}if(isHiresKey(key)&&config.master[key]===''){config.master[key]=null;rebuildPackages();syncTagNodes();recompileFuture()}});
-$('#negativeMode').onclick=()=>changePromptMode('negative');$('#hiresMode').onclick=()=>changePromptMode('hires');
+$('#masterPrompt').addEventListener('input',()=>{if(running)return;let key=currentMasterKey();config.master[key]=$('#masterPrompt').value;recompileFuture(null,false,true);scheduleWorkspaceSave()});
+function finishPromptEdit(){
+ if(retryingPromptFocus||running||$('#masterPrompt').readOnly)return
+ commitPromptField()
+ const key=currentMasterKey()
+ if(key==='positive'){
+  try{applyHiresTags(config.master.positive);rebuildPackages();syncTagNodes();recompileFuture()}catch(e){failLive(e)}
+ }else if(isHiresKey(key)&&config.master[key]==null)renderPackages()
+}
+$('#masterPrompt').addEventListener('blur',finishPromptEdit)
+for(const which of ['negative','hires']){
+ const button=$('#'+which+'Mode'),field=$('#masterPrompt')
+ // Avoid dismissing the keyboard and moving the button before click.
+ button.onpointerdown=e=>{
+  if(e.button===0&&editablePrompt(field)&&promptKeyboardVisible())e.preventDefault()
+ }
+ button.onclick=e=>{
+  const focused=document.activeElement===field
+  if(focused&&editablePrompt(field))finishPromptEdit()
+  changePromptMode(which)
+  // Explicit user gestures only. Restoring tabs/settings never requests focus.
+  if(!editablePrompt(field)||(!focused&&!isHiresKey(currentMasterKey())))return
+  if(document.activeElement!==field)field.focus({preventScroll:true})
+  else if(!promptKeyboardVisible()&&(e?.pointerType==='touch'||matchMedia('(pointer: coarse)').matches))
+   retryPromptFocus(field)
+ }
+}
 $('#hiresEnabled').addEventListener('click',e=>e.stopPropagation());
 $('.hirescheck').addEventListener('click',e=>e.stopPropagation());
 $('#hiresEnabled').addEventListener('change',e=>{setHiresEnabled(e.target.checked);e.target.checked=stages.length>1});
@@ -4054,7 +4631,13 @@ $('#extendBtn').onclick=()=>{
  }
 }
 bindDockHold($('#newBtn'),()=>startNew(),manyDialog);$('#hiresNow').onclick=hiresNow;
-$('#checkpointBtn').onclick=checkpointDialog;$('#addBtn').onclick=()=>nodeDialog();$('#liveMessage').onclick=()=>$('#liveMessage').hidden=true;$('#runBtn').onclick=run;$('#collapsedRunBtn').onclick=run;$('#resetBtn').onclick=()=>{archiveCurrent();resetRun();config.generationId=uid()+uid();delete config.waitForPreview;draw();repaint()};$('#renderBtn').onclick=manualDecode;const savedTabId=loadSaves();importMeta(blankMetadata);repaint();workspaceReady=true;if(workspaceTabs.length){loadTabState(workspaceTabs.find(t=>t.id===savedTabId)||workspaceTabs[0])}else{syncActiveTab();renderWorkspaceTabs();persistSaves()}migrateGalleryCheckpoints();renderWorkspaceTabs();updateDockControls();setAppView('generate');$('#renameTab').onclick=renameWorkspaceTab;window.addEventListener('pagehide',()=>{if(workspaceReady)persistSaves()});document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden'&&workspaceReady)persistSaves()});if(matchMedia('(max-width:720px)').matches){document.querySelector('.checkpoints').open=false;}
+$('#checkpointBtn').onclick=checkpointDialog;$('#addBtn').onclick=()=>nodeDialog();$('#liveMessage').onclick=()=>$('#liveMessage').hidden=true;$('#runBtn').onclick=run;$('#collapsedRunBtn').onclick=run;$('#renderBtn').onclick=manualDecode;
+$('#resetBtn').onclick=()=>{
+ // A mobile button tap doesn't necessarily blur the prompt. Finish the
+ // current edit here so the next tap can start editing in its own gesture.
+ releasePromptFocus()
+ archiveCurrent();resetRun();config.generationId=uid()+uid();delete config.waitForPreview;draw();repaint()
+}
 
 async function refreshMemory(){
  const revision=galleryRevision
@@ -4062,12 +4645,13 @@ async function refreshMemory(){
  if(!running&&!liveLock&&!backgroundRuns.size&&revision===galleryRevision)reconcileImages(records,images)
  $('#memoryCount').textContent='Forge memory · '+records.length+'/96'
  list.replaceChildren()
+ const protectedIds=new Set(protectedRecords())
  for(const r of records.slice().reverse()){
   const row=document.createElement('div'),link=document.createElement('a'),del=document.createElement('button')
   link.href=imagePath(r.id,false,r.format,true);link.download=r.id+'.'+imageFormat(r.format)
   link.textContent='Step '+r.step+' · σ '+r.sigma.toFixed(3)+' · '+r.id.slice(0,6)
   del.textContent='Delete'
-  del.disabled=running||backgroundRuns.size>0||protectedRecords().includes(r.id)
+  del.disabled=running||backgroundRuns.size>0||protectedIds.has(r.id)
   del.onclick=async()=>{
    if(!confirm('Remove this state from Forge memory? Any checkpoints or tabs using it will expire.'))return
    try{
@@ -4083,7 +4667,7 @@ async function imageInventory(){
  const state=await apiLive()
  if(state.output_error&&!state.disk_outputs)throw Error(state.output_error)
  if(!state.disk_outputs)return state
- // Ask for this browser's history once, keeping the progress polling response small.
+ // Ask for the workspace history once, keeping progress polling responses small.
  const ids=[...new Set([...gallery.map(g=>g.thumbnail?.record??g.spec.record),...viewerSamples.map(x=>x.file)].filter(id=>id?.length===32))]
  if(ids.length){
   const saved=await apiLive({action:'savedImages',ids})
@@ -4096,13 +4680,15 @@ function reconcileImages(records,images=[]){
  const ids=new Set([...latents,...images.filter(r=>r.decoded===undefined).map(r=>r.id)])
  const saved=new Set(images.map(r=>r.id+':'+!!r.decoded))
  const exists=(id,decoded)=>ids.has(id)||saved.has(id+':'+!!decoded)
+ const previousSize=viewerSamples.length
  for(let i=viewerSamples.length-1;i>=0;i--){
   const id=viewerSamples[i].file
   if(id.length===32&&!exists(id,viewerSamples[i].decoded))viewerSamples.splice(i,1)
  }
- gallery=gallery.filter(item=>item.pending||exists(item.spec.record,item.spec.decoded))
+ // A missing image is not permission to erase its saved recipe.
  for(const item of gallery){
   if(item.pending&&item.thumbnail&&!exists(item.thumbnail.record,false))delete item.thumbnail
+  if(!item.pending)item.imageMissing=!exists(item.spec.record,item.spec.decoded)
   if(galleryState(item))item.latentAvailable=latents.has(item.spec.record)
  }
  expiredLatents.clear()
@@ -4111,25 +4697,58 @@ function reconcileImages(records,images=[]){
  if(!gallery.some(g=>g.id===gallerySelected))gallerySelected=null
  storeGallery()
  renderGallery()
- try{localStorage.setItem('timeline-browser-v2',JSON.stringify(viewerSamples.filter(x=>x.file.length===32)))}catch{}
+ if(viewerSamples.length!==previousSize)saveBrowserIndex()
 }
 $('#parsePrompt').onclick=()=>$('#importBtn').click()
-applyPanelPrefs()
-const initialGalleryRevision=galleryRevision
-imageInventory().then(s=>{if(!running&&!liveLock&&!backgroundRuns.size&&galleryRevision===initialGalleryRevision)reconcileImages(s.records,s.images||[])}).catch(failLive)
+async function startTimeline(){
+ const panes=[$('.editor-pane'),$('.generation-dock')]
+ for(const pane of panes)pane.inert=true
+ const message=$('#liveMessage')
+ message.hidden=false;message.textContent='Loading PC workspace…'
+ try{
+  workspaceStorage=await TimelineStorage.open()
+  const state=await workspaceStorage.load()
+  gallery=state.gallery
+  savedTabId=loadSaves(state.saves)
+  importMeta(blankMetadata);repaint();workspaceReady=true
+  if(workspaceTabs.length)loadTabState(workspaceTabs.find(t=>t.id===savedTabId)||workspaceTabs[0])
+  else syncActiveTab()
+  migrateGalleryCheckpoints();renderWorkspaceTabs();updateDockControls();setAppView('generate')
+  $('#renameTab').onclick=renameWorkspaceTab
+  if(matchMedia('(max-width:720px)').matches)document.querySelector('.checkpoints').open=false
+  applyPanelPrefs()
+  workspaceStorage.finishMigration(state)
+  window.addEventListener('pagehide',persistSaves)
+  document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden')persistSaves()})
+  workspaceLoading=false
+  for(const pane of panes)pane.inert=false
+  message.hidden=true
+ }catch(error){
+  workspaceLoading=true
+  message.hidden=false
+  message.textContent='Workspace unavailable. '+error.message+' Tap to retry.'
+  message.onclick=()=>location.reload()
+  throw error
+ }
+ const initialGalleryRevision=galleryRevision
+ imageInventory().then(s=>{if(!running&&!liveLock&&!backgroundRuns.size&&galleryRevision===initialGalleryRevision)reconcileImages(s.records,s.images||[])}).catch(failLive)
 
-try{
- const links=JSON.parse(localStorage.getItem(RUN_LINKS)||'[]')
- for(const j of links){if(j.id&&j.branchID)backgroundRuns.set(j.id,{...j,offset:0,ready:false})}
- if(backgroundRuns.size){attachBranchRun(branchID);if(!remoteId)rememberRun(null)}
- else remoteId=localStorage.getItem(RUN_KEY)
-}catch{}
-migrateSeedTabs();persistSaves();renderGallery()
-if(remoteId){liveLock=running=true;uiState()}
-document.addEventListener('visibilitychange',()=>{if(!document.hidden)scheduleMany(0)})
-window.addEventListener('online',()=>scheduleMany(0))
-scheduleMany(0)
-window.addEventListener('pageshow',reconnectTimeline)
-window.addEventListener('online',reconnectTimeline)
-document.addEventListener('visibilitychange',reconnectTimeline)
-reconnectTimeline()
+ try{
+  const links=JSON.parse(localStorage.getItem(RUN_LINKS)||'[]')
+  for(const j of links){if(j.id&&j.branchID)backgroundRuns.set(j.id,{...j,offset:0,ready:false})}
+  if(backgroundRuns.size){attachBranchRun(branchID);if(!remoteId)rememberRun(null)}
+  else remoteId=localStorage.getItem(RUN_KEY)
+ }catch{}
+ migrateSeedTabs();persistSaves();renderGallery()
+ if(remoteId){liveLock=running=true;renderPackages();uiState()}
+ document.addEventListener('visibilitychange',()=>{if(!document.hidden)scheduleMany(0)})
+ window.addEventListener('online',()=>scheduleMany(0))
+ scheduleMany(0)
+ window.addEventListener('pageshow',reconnectTimeline)
+ window.addEventListener('online',reconnectTimeline)
+ document.addEventListener('visibilitychange',reconnectTimeline)
+ reconnectTimeline()
+ window.addEventListener('online',()=>{if(workspaceError)persistSaves()})
+}
+const timelineReady=startTimeline()
+timelineReady.catch(error=>console.error('Timeline workspace startup failed',error))

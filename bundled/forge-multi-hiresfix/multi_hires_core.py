@@ -49,6 +49,8 @@ def hires_passes(prompt, first=None):
         for option in fields[4:]:
             key,sep,value=option.partition('=')
             if key=='upscaler' and sep and value:st[key]=unquote(value)
+            elif key=='sampler' and unquote(value) in ('Euler','Euler a','DPM++ 2M'):st[key]=unquote(value)
+            elif key=='scheduler' and unquote(value) in ('Automatic','Karras','Exponential','Normal','Simple','SGM Uniform'):st[key]=unquote(value)
             elif key=='seed' and sep and value.isdigit() and 0<=int(value)<=4294967295:st[key]=int(value)
             else:raise ValueError('Invalid Hiresfix option '+option)
         found[si]=st
@@ -59,7 +61,8 @@ def hires_passes(prompt, first=None):
 
 def canonical_tag(si,st):
     vals=[format(st[k],'.15g') for k in ('scale','strength','steps','cfg')]
-    return '<hr'+str(si)+'fix:'+':'.join(vals)+':upscaler='+quote(st['upscaler'],safe="~!*'()")+((':seed='+str(st['seed'])) if 'seed' in st else '')+'>'
+    overrides=''.join(':'+key+'='+quote(st[key],safe='') for key in ('sampler','scheduler') if key in st)
+    return '<hr'+str(si)+'fix:'+':'.join(vals)+':upscaler='+quote(st['upscaler'],safe="~!*'()")+overrides+((':seed='+str(st['seed'])) if 'seed' in st else '')+'>'
 
 def portable_prompt(prompt, passes, through):
     # Keep tags for the executed pass prefix. The same literal instructions
@@ -117,13 +120,21 @@ def pass_events(prompt,hrprompt,si,st,scheduler):
             at=position(parts[0].strip(),st['steps']);t=parts[1].strip()
             options=[v.strip() for v in parts[2:]]
             mode=options.pop(0) if options and options[0] in ('matched','exact','shared') else ('exact' if t.lower().startswith('abs') else 'matched')
-            node=dict(kind='reset',at=at,target=target(t,st,at,scheduler),mode=mode)
+            if t.lower().startswith('sigma='):
+                if not re.fullmatch(r'(?:[0-9]+\.?[0-9]*|\.[0-9]+)',t[6:]) or not 0<float(t[6:])<=3.4028234663852886e38:
+                    raise ValueError('Invalid sigma target')
+                node=dict(kind='reset',at=at,target=0 if at==st['steps'] else at,
+                          mode='exact',direct=float(t[6:]))
+            else:
+                node=dict(kind='reset',at=at,target=target(t,st,at,scheduler),mode=mode)
             for option in options:
                 k,sep,v=option.partition('=')
                 if not sep or not v.isdigit():raise ValueError('Invalid reset option')
                 if k=='steps' and 0<=int(v)<=300:node['added']=int(v)
                 elif k=='seed' and 0<=int(v)<=4294967295:node['seed']=int(v)
                 else:raise ValueError('Invalid reset option: '+option)
+            if 'direct' in node and at==st['steps']:
+                node['added']=node.get('added') or 6
             nodes.append(node)
     return nodes,cfg
 
@@ -150,29 +161,35 @@ def cfg_events(payload,n):
 
 def steps_and_events(st,nodes):
     p=0;seen=set();out=[]
+    count_steps=0
+    def step(a,b):
+        nonlocal count_steps
+        count_steps+=1
+        if count_steps>2500:
+            raise ValueError('Pass exceeds 2500 sampling steps')
+        out.append(dict(kind='step',a=a,b=b))
+    by_position={}
+    for i,node in sorted(enumerate(nodes),key=lambda pair:pair[1]['kind']=='reset'):
+        by_position.setdefault(node['at'],[]).append((i,node))
     while p<=st['steps']:
         rewind=False
         # Seed and other state changes precede reset, as in Timeline.
-        for i,node in sorted(enumerate(nodes),key=lambda pair:pair[1]['kind']=='reset'):
-            if i in seen or node['at']!=p:continue
+        for i,node in by_position.get(p,()):
+            if i in seen:continue
             seen.add(i);out.append(node)
             if node['kind']=='reset' and node['target']!=p:
                 to=node['target']
                 if to<p and 'added' in node:
                     count=node['added']
                     for k in range(count):
-                        out.append(dict(kind='step',a=to+(p-to)*k/count,b=to+(p-to)*(k+1)/count))
+                        step(to+(p-to)*k/count,to+(p-to)*(k+1)/count)
                     continue
-                if to>p:out.append(dict(kind='step',a=p,b=to))
+                if to>p:step(p,to)
                 p=to;rewind=True;break
-        if rewind:
-            if p<0:
-                # Timeline permits full-grid negative positions for absolute resets.
-                pass
-            continue
+        if rewind:continue
         if p>=st['steps']:break
-        out.append(dict(kind='step',a=p,b=p+1));p+=1
-        if len(out)>2500:raise ValueError('Pass exceeds 2500 operations')
+        step(p,p+1)
+        p+=1
     return out
 
 def split_top(text,sep):
@@ -234,7 +251,10 @@ def resolve_hires(text,local,n,base_n):
     return clean(parse(mask(text)))
 
 def compile_pass(base,st,si,prompt,negative,hrprompt,hrnegative,base_img=False):
-    nodes,cfg=pass_events(prompt,hrprompt,si,st,base['scheduler'])
+    scheduler=st.get('scheduler',base['scheduler'])
+    sampler=st.get('sampler',base['sampler_name'])
+    estimate='Karras' if scheduler=='Automatic' and sampler=='DPM++ 2M' else scheduler
+    nodes,cfg=pass_events(prompt,hrprompt,si,st,estimate)
     events=steps_and_events(st,nodes)
     total=sum(e['kind']=='step' for e in events)
     ranges=[raw for index,kind,_,raw in tags(prompt) if index==si and kind=='lumrange']
@@ -249,6 +269,7 @@ def compile_pass(base,st,si,prompt,negative,hrprompt,hrnegative,base_img=False):
     changes=cfg_events(cfg,total)
     # Timeline requires schedules to fit both original and expanded steps.
     if cfg:cfg_events(cfg,st['steps'])
+    anchor=None
     local=0;current=st['cfg'];reseed=None;reset=None;segments=[];pending=None
     def finish():
         nonlocal pending
@@ -258,19 +279,21 @@ def compile_pass(base,st,si,prompt,negative,hrprompt,hrnegative,base_img=False):
         if kind=='seed':finish();reseed=e['value'];continue
         if kind=='reset':
             finish()
-            if e['target']<e['at']:
-                if segments:segments[-1]['route']['nextReset']=dict(target=e['target'],mode=e['mode'])
+            anchor=dict(at=e['target'],value=e['direct']) if 'direct' in e else None
+            if anchor or e['target']<e['at']:
+                if segments and not anchor:segments[-1]['route']['nextReset']=dict(target=e['target'],mode=e['mode'])
                 reset=dict(target=e['target'],mode=e['mode'],before=reseed,seed=e.get('seed'));reseed=None
             continue
         if local in changes:finish();current=changes[local]
         pos=resolve_hires(hrprompt or prompt,local,st['steps'],base['steps']) if si else clean(prompt)
         neg=resolve_hires(hrnegative or negative,local,st['steps'],base['steps']) if si else clean(negative)
-        c=dict(base,prompt=pos or ' ',negative_prompt=neg,steps=st['steps'],width=st['width'],height=st['height'],cfg_scale=current,seed=st.get('seed',base['seed']))
+        c=dict(base,sampler_name=sampler,scheduler=scheduler,prompt=pos or ' ',negative_prompt=neg,steps=st['steps'],width=st['width'],height=st['height'],cfg_scale=current,seed=st.get('seed',base['seed']))
         if pending is not None and pending['config']==c and not reset and reseed is None and len(pending['route']['points'])<301:
             pending['route']['points'].append(e['b'])
         else:
             finish()
             r=dict(points=[reset['target'] if reset else e['a'],e['b']],strength=st['strength'],total=total,seed=c['seed'],autoSeed=bool(reset),reset=bool(reset),upscaler=st.get('upscaler','Latent'))
+            if anchor:r['sigmaAnchor']=anchor
             if ranges:r['lumRanges']=ranges
             if initial and local==0:r['lumex']=initial
             if reset:
@@ -290,6 +313,6 @@ def compile_recipe(base,prompt,negative,hrprompt='',hrnegative='',first=None,bas
     width,height=base['width'],base['height']
     for h in hires:
         width=math.floor(width*h['scale']/8+.5)*8;height=math.floor(height*h['scale']/8+.5)*8
-        if not 64<=width<=2048 or not 64<=height<=2048:raise ValueError('Hires dimensions exceed 2048 pixels')
+        if min(width,height)<64:raise ValueError('Hires dimensions must be at least 64 pixels')
         passes.append(dict(h,width=width,height=height))
     return [(st,compile_pass(base,st,i,prompt,negative,hrprompt,hrnegative,base_img)) for i,st in enumerate(passes)]

@@ -118,20 +118,32 @@ def copy_favorite(data, fmt, uid, decoded=False):
         raise ValueError('Could not save to Forge Neo Favorites: '+str(exc)) from exc
 
 
+def schedule_settings(data):
+    steps = data.get('steps')
+    if type(steps) is not int or not 1 <= steps <= 300:
+        raise ValueError('Invalid steps (1–300)')
+    c = {'steps': steps}
+    for k, values in [('sampler_name', ['Euler','Euler a','DPM++ 2M']), ('scheduler',['Automatic','Karras','Exponential','Normal','Simple','SGM Uniform'])]:
+        if data.get(k) not in values:
+            raise ValueError('Unsupported '+k)
+        c[k] = data[k]
+    return c
+
+
 def config(data):
     if not isinstance(data, dict):
         raise ValueError('Missing generation settings')
     c = {}
-    for name, low, high in [('width', 64, 2048), ('height', 64, 2048),
-                            ('seed', 0, 4294967295), ('steps', 1, 300)]:
+    for name in ('width', 'height'):
         v = data.get(name)
-        if type(v) != int or not low <= v <= high or (name in ('width','height') and v % 8):
-            raise ValueError(f'Invalid {name} ({low}–{high}, dimensions in multiples of 8)')
+        if type(v) != int or v < 64 or v % 8:
+            raise ValueError(f'Invalid {name} (minimum 64, multiple of 8)')
         c[name] = v
-    for k, values in [('sampler_name', ['Euler','Euler a']), ('scheduler',['Automatic','Karras','Exponential','Normal','Simple','SGM Uniform'])]:
-        if data.get(k) not in values:
-            raise ValueError('Unsupported '+k)
-        c[k] = data[k]
+    seed = data.get('seed')
+    if type(seed) is not int or not 0 <= seed <= 4294967295:
+        raise ValueError('Invalid seed (0–4294967295)')
+    c['seed'] = seed
+    c.update(schedule_settings(data))
     for k in ('prompt','negative_prompt'):
         v = data.get(k)
         if not isinstance(v,str) or len(v)>8000 or '<' in re.sub(r'<(?:lora|hypernet):[^<>\r\n]+>', '', v, flags=re.I):
@@ -146,8 +158,53 @@ def config(data):
     return c
 
 
+class Dpmpp2M:
+    """Carry the previous clean prediction across Neo's single-step calls."""
+
+    def __init__(self, native, parent, device):
+        self.native = native
+        self.previous = None
+        if parent:
+            saved = parent.get('dpmpp_history')
+            if saved is None:
+                raise ValueError('DPM++ 2M history is missing. Restart this pass.')
+            self.previous = tuple(t.to(device=device) for t in saved)
+
+    def snapshot(self):
+        # Independent CPU storage lets several branches reuse the same checkpoint.
+        return tuple(t.detach().cpu().contiguous().clone() for t in self.previous)
+
+    def __call__(self, model, x, sigmas, *, extra_args, callback, disable):
+        # Neo's first-order update on a pair is also the 2M update when fed
+        # the two-step prediction. Keep the raw prediction for previews and
+        # the next step. Never evaluate the denoiser twice.
+        current, target = sigmas
+        previous = self.previous
+
+        def predict(latent, sigma, **kwargs):
+            clean = model(latent, sigma, **kwargs)
+            self.previous = (current, clean)
+            if previous is None:
+                return clean
+            prior, old_clean = previous
+            # Finish at sigma zero with the unmodified prediction. Avoid a
+            # singular ratio on repeated sigma values in a discrete schedule.
+            if not bool((target > 0) & (target < current) & (current < prior)):
+                return clean
+            log_current = current.log()
+            ratio = (prior.log() - log_current) / (log_current - target.log())
+            weight = 1 / (2 * ratio)
+            return (1 + weight) * clean - weight * old_clean
+
+        def report(data):
+            callback(dict(data, denoised=self.previous[1]))
+
+        return self.native(predict, x, sigmas, extra_args=extra_args,
+                           callback=report, disable=disable)
+
+
 def walk(native, model, x, sigmas, start, stop, extra_args, callback, noise, pause, progress, eta=1., s_noise=1.):
-    # Neo's callback precedes both the Euler update and the ancestral noise draw.
+    # Neo reports the prediction before updating the latent and drawing any noise.
     model.step = start
     last = None
     for i in range(start, stop):
@@ -209,6 +266,13 @@ def route_options(d, c, parent):
     if recipe is not None and 'fields' in recipe and (not isinstance(recipe['fields'],dict) or
             any(not native_recipe_field(k) or not isinstance(v,str) or len(v)>(48000 if k in ('Timeline ControlNet','ControlNet Timeline') else 16000) for k,v in recipe['fields'].items())):
         raise ValueError('Invalid native recipe fields')
+    anchor=route.get('sigmaAnchor')
+    if anchor is not None:
+        if (not isinstance(anchor,dict) or type(anchor.get('at'))!=int
+                or not 0<=anchor['at']<c['steps'] or anchor['at']>points[0]
+                or type(anchor.get('value')) not in (int,float)
+                or not 0<anchor['value']<=3.4028234663852886e38):
+            raise ValueError('Invalid direct sigma target')
     upcoming=route.get('nextReset')
     if upcoming is not None and (not isinstance(upcoming,dict) or
             type(upcoming.get('target')) not in (int,float) or not -100000<=upcoming['target']<=c['steps']):
@@ -227,7 +291,7 @@ def route_options(d, c, parent):
                 if spec.end>total:raise ValueError('Luminance range exceeds executed pass')
             except (KeyError,ValueError) as exc:
                 raise ValueError('Invalid luminance range: '+str(exc)) from exc
-    return dict(control=route.get('control'),lumex=route.get('lumex'),lumRanges=ranges,panels=route.get('panels'),total=total,recipe=recipe,autoSeed=bool(route.get('autoSeed')),nextReset=upcoming,reseed=reseed,afterSeed=after,points=points,strength=strength,seed=seed,image=image,mode=route.get('mode','exact'),
+    return dict(control=route.get('control'),lumex=route.get('lumex'),lumRanges=ranges,panels=route.get('panels'),total=total,recipe=recipe,autoSeed=bool(route.get('autoSeed')),nextReset=upcoming,sigmaAnchor=anchor,reseed=reseed,afterSeed=after,points=points,strength=strength,seed=seed,image=image,mode=route.get('mode','exact'),
                 reset=bool(route.get('reset')),resize=route.get('resize','crop'),upscaler=route.get('upscaler',''))
 
 
@@ -1235,6 +1299,9 @@ def generate(c, parent, stop, pause, progress, route=None, *, forge_job=False):
                     if not torch.equal(schedule, parent['schedule']) or x.shape != parent['x'].shape:
                         raise ValueError('Forge schedule or latent shape changed. Restore the original settings.')
                     x = parent['x'].to(device=x.device, copy=True)
+                solver = native
+                if c['sampler_name'] == 'DPM++ 2M':
+                    solver = Dpmpp2M(native, None if route and route['reset'] else parent, x.device)
                 previous=parent
                 offset=start
                 for index,(part,cfg) in enumerate(parts):
@@ -1255,6 +1322,19 @@ def generate(c, parent, stop, pause, progress, route=None, *, forge_job=False):
                         if idx==lo:return sigmas[lo]
                         return sigmas[lo].lerp(sigmas[lo+1],idx-lo)
                     path=torch.stack([value(pos) for pos in points])
+                    anchor=part and part.get('sigmaAnchor')
+                    if anchor:
+                        # Use the real Forge grid even on a resumed segment.
+                        # The ratio at the anchor is exactly one.
+                        origin=value(anchor['at'])
+                        if not float(origin)>0:
+                            raise ValueError('No positive sigma at this scheduler position')
+                        path=(path/origin)*anchor['value']
+                        if not bool(torch.isfinite(path).all()) or not bool(path[0]>0):
+                            raise ValueError('Sigma is outside the sampler precision range')
+                        if not previous and source is None:
+                            x=x*(path[0]/origin)
+
                     if index==0 and source is not None:
                         x=source.to(x)+initial.to(x)*path[0]
                     def amount(a,b):
@@ -1267,7 +1347,15 @@ def generate(c, parent, stop, pause, progress, route=None, *, forge_job=False):
                     if upcoming:
                         cap,_=reset_budget(upcoming.get('mode','matched'),path[-1],upcoming['target'],amount(path[-2],path[-1]))
                     if previous and part and part['reset']:
-                        _,extra=reset_budget(part['mode'],previous['sigma'],points[0],previous.get('fresh',0.))
+                        # An injected or rewound latent starts a new solver trajectory.
+                        if isinstance(solver, Dpmpp2M):
+                            solver.previous = None
+                        if anchor:
+                            # Lowering sigma changes the noise level presented to
+                            # the model without drawing noise or modifying x.
+                            extra=budget('exact',previous['sigma'],float(path[0]),0.,0.)[1]
+                        else:
+                            _,extra=reset_budget(part['mode'],previous['sigma'],points[0],previous.get('fresh',0.))
                         if extra:
                             if part['autoSeed'] or part['mode']=='shared':
                                 draw=self.rng.next()
@@ -1288,7 +1376,7 @@ def generate(c, parent, stop, pause, progress, route=None, *, forge_job=False):
                         executed[0]=offset+step_count
                         m.step=offset+step_count
                         step_count+=1
-                        updated=native(m,*args,**kwargs)
+                        updated=solver(m,*args,**kwargs)
                         if residency and last_use==(index,step_count-1):
                             residency.release()
                         return updated
@@ -1302,6 +1390,8 @@ def generate(c, parent, stop, pause, progress, route=None, *, forge_job=False):
                         break
                     previous=dict(sigma=b,fresh=result['fresh'],noise_seed=active_seed)
                     x,offset=latent,end
+                if isinstance(solver, Dpmpp2M) and b > 0:
+                    result['dpmpp_history'] = solver.snapshot()
                 saved = latent.detach().cpu().contiguous().clone()
                 result.update(step=end, grid=schedule.tolist(), x=saved, schedule=schedule, rng=rng.get_state(),
                               identity=identity, model=str(self.sd_model_name), sigma=b,
